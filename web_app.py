@@ -32,6 +32,24 @@ def create_app():
 
     # ==================== 辅助函数 ====================
 
+    # 批量下载：单次提交上限（主页每次轮询全量重建表格，单批过大将拖慢轮询）
+    MAX_BATCH_ITEMS = 200
+
+    def _build_task_headers(data: dict) -> dict:
+        """构造下载请求头（可选）：任务级覆盖 > 全局设置 > 不附加"""
+        headers = {}
+        task_ua = (data.get('user_agent') or '').strip()
+        task_ref = (data.get('referer') or '').strip()
+        if task_ua:
+            headers['User-Agent'] = task_ua
+        elif config.get_user_agent():
+            headers['User-Agent'] = config.get_user_agent()
+        if task_ref:
+            headers['Referer'] = task_ref
+        elif config.get_referer():
+            headers['Referer'] = config.get_referer()
+        return headers
+
     def save_to_txt(record: dict):
         """保存接收到的数据到 txt 文件"""
         filename = os.path.join(DATA_DIR, "received_data.txt")
@@ -158,17 +176,7 @@ def create_app():
             }), 400
 
         # 构造下载请求头（可选）：任务级覆盖 > 全局设置 > 不附加
-        headers = {}
-        task_ua = (data.get('user_agent') or '').strip()
-        task_ref = (data.get('referer') or '').strip()
-        if task_ua:
-            headers['User-Agent'] = task_ua
-        elif config.get_user_agent():
-            headers['User-Agent'] = config.get_user_agent()
-        if task_ref:
-            headers['Referer'] = task_ref
-        elif config.get_referer():
-            headers['Referer'] = config.get_referer()
+        headers = _build_task_headers(data)
 
         try:
             task = task_manager.add_task(url, custom_name, headers=headers)
@@ -185,6 +193,100 @@ def create_app():
                 'error': str(e)
             }), 500
     
+    @app.route('/api/tasks/batch', methods=['POST'])
+    def add_tasks_batch():
+        """
+        批量添加下载任务
+
+        Body:
+            items: [{name, url, line?}]   1 ~ MAX_BATCH_ITEMS 条
+            user_agent?, referer?         批次级，留空回退全局设置
+
+        说明：客户端应已过滤「缺少名称 / 非 http(s)」的行，服务端仍逐条复验，
+              并对批次内重复链接自动跳过。部分条目失败时仍返回 200，明细见 results。
+        """
+        data = request.get_json(silent=True) or {}
+        items = data.get('items')
+
+        if not isinstance(items, list) or not items:
+            return jsonify({
+                'success': False,
+                'error': '请提供至少一条任务（每行格式：名称 链接）'
+            }), 400
+
+        if len(items) > MAX_BATCH_ITEMS:
+            return jsonify({
+                'success': False,
+                'error': f'单次最多提交 {MAX_BATCH_ITEMS} 条任务，当前 {len(items)} 条'
+            }), 400
+
+        headers = _build_task_headers(data)
+
+        results = []
+        seen_urls = {}
+        added = skipped = failed = 0
+
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                failed += 1
+                results.append({
+                    'index': idx, 'line': None, 'name': '', 'url': '',
+                    'status': 'failed', 'task_id': None, 'task': None,
+                    'reason': '数据格式错误（每一项应为对象）'
+                })
+                continue
+
+            line_no = item.get('line')
+            line_no = line_no if isinstance(line_no, int) else None
+            name = (item.get('name') or '').strip()
+            url = (item.get('url') or '').strip()
+            base = {'index': idx, 'line': line_no, 'name': name, 'url': url}
+
+            if not name:
+                failed += 1
+                results.append({**base, 'status': 'failed', 'task_id': None,
+                                'task': None, 'reason': '缺少名称（每行格式：名称 链接）'})
+                continue
+
+            if not url or not re.match(r'^https?://', url, re.I):
+                failed += 1
+                results.append({**base, 'status': 'failed', 'task_id': None,
+                                'task': None, 'reason': '链接必须以 http:// 或 https:// 开头'})
+                continue
+
+            if url in seen_urls:
+                skipped += 1
+                results.append({**base, 'status': 'skipped', 'task_id': None,
+                                'task': None,
+                                'reason': f'与本批次第 {seen_urls[url]} 条链接重复，已自动跳过'})
+                continue
+
+            seen_urls[url] = idx + 1
+            try:
+                task = task_manager.add_task(url, name, headers=headers)
+                added += 1
+                results.append({**base, 'status': 'added', 'task_id': task.task_id,
+                                'task': task.to_dict(), 'reason': ''})
+            except Exception as e:
+                # 单条失败不影响整批
+                failed += 1
+                results.append({**base, 'status': 'failed', 'task_id': None,
+                                'task': None, 'reason': str(e)})
+
+        logger.info(
+            f"Web 端批量添加任务: 提交 {len(items)}, 成功 {added}, "
+            f"跳过 {skipped}, 失败 {failed}, headers={list(headers.keys())}"
+        )
+
+        return jsonify({
+            'success': True,
+            'total': len(items),
+            'added': added,
+            'skipped': skipped,
+            'failed': failed,
+            'results': results
+        })
+
     @app.route('/api/tasks/<int:task_id>/pause', methods=['POST'])
     def pause_task(task_id):
         """暂停任务"""

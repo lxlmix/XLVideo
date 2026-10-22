@@ -435,6 +435,119 @@
             white-space: nowrap;
         }
 
+        /* ========== 下载列表分页 ========== */
+
+        .pager {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 12px;
+            margin-top: 16px;
+        }
+
+        .pager .pager-btn {
+            width: auto;              /* 覆盖移动端 .btn 的全宽规则 */
+            padding: 8px 18px;
+            font-size: 13px;
+        }
+
+        .pager .pager-btn:disabled {
+            opacity: 0.45;
+            cursor: not-allowed;
+            background-color: #f5f5f7;
+            color: #8e8e93;
+        }
+
+        .pager .pager-info {
+            font-size: 13px;
+            color: #8e8e93;
+            white-space: nowrap;
+        }
+
+        /* ========== 批量下载页面样式 ========== */
+
+        .batch-textarea {
+            width: 100%;
+            min-height: 170px;
+            padding: 12px 16px;
+            border: 1px solid #d1d1d6;
+            border-radius: 8px;
+            font-size: 14px;
+            line-height: 1.7;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            resize: vertical;
+            transition: border-color 0.2s;
+        }
+
+        .batch-textarea:focus {
+            outline: none;
+            border-color: #0071e3;
+            border-width: 2px;
+        }
+
+        .batch-hint {
+            display: block;
+            margin-top: 8px;
+            font-size: 12px;
+            line-height: 1.8;
+            color: #8e8e93;
+        }
+
+        .batch-hint code {
+            padding: 1px 5px;
+            border-radius: 4px;
+            background-color: #f5f5f7;
+            color: #1d1d1f;
+        }
+
+        .bd-summary {
+            margin-left: auto;
+            align-self: center;
+            font-size: 12px;
+            white-space: nowrap;
+            color: #8e8e93;
+        }
+
+        /* 预览表中「无效 / 重复」行的标记 */
+        .preview-table tr.bd-row-invalid td {
+            background-color: #fff1f0;
+        }
+
+        .preview-table tr.bd-row-invalid td.bd-reason {
+            color: #ff3b30;
+            font-weight: 500;
+        }
+
+        .preview-table tr.bd-row-skipped td {
+            color: #8e8e93;
+        }
+
+        .bd-reason {
+            font-size: 12px;
+        }
+
+        @media (max-width: 768px) {
+            /* 4 个标签在窄屏允许换行，避免互相挤压 */
+            .tabs {
+                flex-wrap: wrap;
+            }
+
+            .tab-btn {
+                padding: 10px 10px;
+            }
+
+            /* 防止 iOS 聚焦时自动缩放 */
+            .batch-textarea {
+                font-size: 16px;
+            }
+
+            .bd-summary {
+                width: 100%;
+                margin-left: 0;
+                text-align: center;
+            }
+        }
+
         /* ========== 批量重命名页面样式 ========== */
 
         .breadcrumb {
@@ -633,6 +746,7 @@
 
         .batch-actions {
             display: flex;
+            flex-wrap: wrap;
             gap: 10px;
             margin-top: 10px;
         }
@@ -742,6 +856,7 @@
 
         <div class="tabs">
             <button class="tab-btn active" onclick="switchTab('home')">主页</button>
+            <button class="tab-btn" onclick="switchTab('batchdl')">批量下载</button>
             <button class="tab-btn" onclick="switchTab('rename')">批量重命名</button>
             <button class="tab-btn" onclick="switchTab('settings')">设置</button>
         </div>
@@ -780,6 +895,58 @@
                     <!-- 任务列表将在这里动态生成 -->
                 </tbody>
             </table>
+
+            <!-- 分页控件（超过一页时显示） -->
+            <div class="pager" id="taskPager" style="display: none;"></div>
+        </div>
+
+        <!-- 批量下载标签 -->
+        <div id="batchdl" class="tab-content">
+            <div class="input-group">
+                <label for="batchText">批量任务列表（每行一条：名称 链接）</label>
+                <textarea id="batchText" class="batch-textarea" rows="8" spellcheck="false"
+                          placeholder="名称1 https://example.com/video1&#10;名称2 https://example.com/video2&#10;&#10;名称中可以包含空格，程序按「最后一个空白」拆分名称与链接"></textarea>
+                <small class="batch-hint">
+                    每行格式：<code>名称 链接</code>。名称必填，只填链接的行会标红且不会提交；
+                    同一批次内重复链接自动跳过；以 <code>#</code> 开头的行视为注释；单次最多 200 条，
+                    超出下载并发数的任务会排队显示「等待中」。
+                </small>
+            </div>
+
+            <div class="batch-actions">
+                <button class="btn btn-secondary" onclick="bdPreviewOnly()">检查 / 预览</button>
+                <button class="btn btn-primary" id="bdSubmitBtn" onclick="bdSubmit()">开始批量下载</button>
+                <button class="btn btn-secondary" onclick="bdClear()">清空</button>
+                <span class="bd-summary" id="bdParseSummary"></span>
+            </div>
+
+            <!-- 解析结果预览 -->
+            <div id="bdPreviewWrap" style="display: none; margin-top: 16px;">
+                <h4 style="margin-bottom: 8px; font-size: 14px;">解析结果预览</h4>
+                <table class="preview-table">
+                    <thead>
+                        <tr><th>行号</th><th>名称</th><th>链接</th><th>检查结果</th></tr>
+                    </thead>
+                    <tbody id="bdPreviewBody"></tbody>
+                </table>
+            </div>
+
+            <!-- 本批次下载进度 -->
+            <div id="bdResultWrap" style="display: none; margin-top: 24px;">
+                <h4 style="margin-bottom: 8px; font-size: 14px;">本批次下载进度</h4>
+                <table class="task-table">
+                    <thead>
+                        <tr>
+                            <th>序号</th>
+                            <th>名称</th>
+                            <th>链接</th>
+                            <th>进度</th>
+                            <th>状态</th>
+                        </tr>
+                    </thead>
+                    <tbody id="bdTaskBody"></tbody>
+                </table>
+            </div>
         </div>
 
         <!-- 批量重命名标签 -->
@@ -1034,6 +1201,29 @@
             }
         }
 
+        // 读取响应：服务端异常时可能返回 HTML 错误页，先取文本再解析，
+        // 避免 JSON 解析异常掩盖真实状态码（如 404 旧版本、500 异常页）
+        async function readJsonResponse(resp) {
+            const raw = await resp.text();
+            try {
+                return { ok: resp.ok, status: resp.status, data: JSON.parse(raw) };
+            } catch (e) {
+                return { ok: false, status: resp.status, data: null, raw: raw };
+            }
+        }
+
+        // 把「非 JSON / 404」等异常响应翻译成可读原因
+        function explainApiFailure(r) {
+            if (r.data && r.data.error) return r.data.error;
+            if (r.status === 404) {
+                return '接口不存在（HTTP 404），服务端可能仍在运行旧版本，请重启服务后重试';
+            }
+            if (r.status === 405) {
+                return '接口方法不被允许（HTTP 405），请确认服务端已加载最新代码';
+            }
+            return '服务端返回了非 JSON 内容（HTTP ' + r.status + '），请检查服务是否已加载最新代码';
+        }
+
         // 添加任务
         async function addTask() {
             const url = document.getElementById('videoUrl').value.trim();
@@ -1061,15 +1251,15 @@
                     body: JSON.stringify(payload)
                 });
 
-                const data = await response.json();
+                const r = await readJsonResponse(response);
 
-                if (data.success) {
-                    alert(`任务 ${data.task.task_id} 已添加！`);
+                if (r.data && r.data.success) {
+                    alert(`任务 ${r.data.task.task_id} 已添加！`);
                     document.getElementById('videoUrl').value = '';
                     document.getElementById('videoName').value = '';
                     loadTasks();
                 } else {
-                    alert('添加任务失败: ' + data.error);
+                    alert('添加任务失败: ' + explainApiFailure(r));
                 }
             } catch (error) {
                 alert('添加任务失败: ' + error.message);
@@ -1088,7 +1278,9 @@
                 const data = await response.json();
 
                 if (data.success) {
-                    renderTasks(data.tasks || []);
+                    const tasks = data.tasks || [];
+                    renderTasks(tasks);
+                    bdOnTasksUpdated(tasks);   // 批量下载页复用同一次轮询刷新进度，不新增定时器
                 } else {
                     console.error('加载任务失败:', data.error);
                 }
@@ -1097,12 +1289,106 @@
             }
         }
 
+        // ========== 下载列表：排序与分页 ==========
+
+        const TASK_PAGE_SIZE = 10;   // 每页条数
+        const TASK_POLL_INTERVAL_MS = 3000;   // 任务列表轮询间隔（毫秒）
+
+        // 状态优先级：数字越小越靠前
+        // 0 = 正在下载 / 转码 / 失败（置顶），1 = 排队等中间态，2 = 已完成（置底）
+        const TASK_STATUS_PRIORITY = {
+            '下载中': 0,
+            '转码中': 0,
+            '失败': 0,
+            '等待中': 1,
+            '已暂停': 1,
+            '已取消': 1
+        };
+
+        let taskPage = 1;        // 当前页码（从 1 开始）
+        let taskCache = [];      // 最近一次拉取的任务，翻页时不重复请求
+
+        function taskPriority(status) {
+            return TASK_STATUS_PRIORITY[status] !== undefined ? TASK_STATUS_PRIORITY[status] : 2;
+        }
+
+        // 排序：先按状态分组（已完成置底），组内按添加顺序倒序（task_id 越大越靠前）
+        function sortTasksForDisplay(tasks) {
+            return tasks.slice().sort((a, b) => {
+                const pa = taskPriority(a.status);
+                const pb = taskPriority(b.status);
+                if (pa !== pb) return pa - pb;
+                return b.task_id - a.task_id;
+            });
+        }
+
+        // 渲染分页控件（总数不超过一页时隐藏）
+        function renderTaskPager(total) {
+            const pager = document.getElementById('taskPager');
+            if (!pager) return;
+
+            if (total <= TASK_PAGE_SIZE) {
+                pager.innerHTML = '';
+                pager.style.display = 'none';
+                pager.dataset.sig = '';
+                return;
+            }
+
+            pager.style.display = 'flex';
+            const totalPages = Math.ceil(total / TASK_PAGE_SIZE);
+
+            // 内容未变化时不重建，避免轮询打断用户点击
+            const sig = total + '|' + taskPage;
+            if (pager.dataset.sig === sig) return;
+            pager.dataset.sig = sig;
+
+            const prevBtn = document.createElement('button');
+            prevBtn.className = 'btn btn-secondary pager-btn';
+            prevBtn.textContent = '上一页';
+            prevBtn.disabled = taskPage <= 1;
+            prevBtn.onclick = () => changeTaskPage(-1);
+
+            const info = document.createElement('span');
+            info.className = 'pager-info';
+            info.textContent = '第 ' + taskPage + ' / ' + totalPages + ' 页 · 共 ' + total + ' 条';
+
+            const nextBtn = document.createElement('button');
+            nextBtn.className = 'btn btn-secondary pager-btn';
+            nextBtn.textContent = '下一页';
+            nextBtn.disabled = taskPage >= totalPages;
+            nextBtn.onclick = () => changeTaskPage(1);
+
+            pager.innerHTML = '';
+            pager.appendChild(prevBtn);
+            pager.appendChild(info);
+            pager.appendChild(nextBtn);
+        }
+
+        // 翻页：仅重绘，不重新请求（状态仍由轮询更新）
+        function changeTaskPage(delta) {
+            const totalPages = Math.max(1, Math.ceil(taskCache.length / TASK_PAGE_SIZE));
+            const target = taskPage + delta;
+            if (target < 1 || target > totalPages) return;
+            taskPage = target;
+            renderTasks(taskCache);
+        }
+
         // 渲染任务列表
         function renderTasks(tasks) {
+            taskCache = tasks || [];
+
+            const sorted = sortTasksForDisplay(taskCache);
+            const totalPages = Math.max(1, Math.ceil(sorted.length / TASK_PAGE_SIZE));
+            if (taskPage > totalPages) taskPage = totalPages;   // 清空/删除后页码越界时回退
+            if (taskPage < 1) taskPage = 1;
+
+            const start = (taskPage - 1) * TASK_PAGE_SIZE;
+            const pageTasks = sorted.slice(start, start + TASK_PAGE_SIZE);
+
             const tbody = document.getElementById('taskList');
             tbody.innerHTML = '';
 
-            tasks.forEach(task => {
+            pageTasks.forEach(task => {
                 const row = document.createElement('tr');
 
                 // 序号
@@ -1227,6 +1513,8 @@
 
                 tbody.appendChild(row);
             });
+
+            renderTaskPager(sorted.length);
         }
 
         // 暂停任务
@@ -1542,6 +1830,321 @@
             } catch (error) {
                 showToast('重置设置失败: ' + error.message, 'error');
             }
+        }
+
+        // ========== 批量下载功能 ==========
+
+        const BD_MAX_ITEMS = 200;                 // 与后端 MAX_BATCH_ITEMS 保持一致
+        const BD_LINE_RE = /^(.*\S)\s+(\S+)$/;    // 贪婪 .* → 在最后一个空白段切分
+        const BD_URL_RE = /^https?:\/\//i;
+        const BD_STATUS_CLASS = {
+            '等待中': 'status-pending',
+            '下载中': 'status-downloading',
+            '转码中': 'status-transcoding',
+            '已完成': 'status-completed',
+            '失败': 'status-failed',
+            '已暂停': 'status-paused',
+            '已取消': 'status-cancelled',
+            '已清除': 'status-cancelled'
+        };
+
+        // 本批次状态：每项 { seq, line, name, url, taskId, status, reason, progress, taskStatus, _tr }
+        const bdState = { items: [] };
+
+        // 文本归一化：去 BOM / 零宽字符，U+2028/2029 转空格，统一换行
+        function bdNormalize(raw) {
+            return (raw || '')
+                .replace(/^\uFEFF/, '')
+                .replace(/[\u200B-\u200D\uFEFF]/g, '')
+                .replace(/[\u2028\u2029]/g, ' ')
+                .replace(/\r\n?/g, '\n');
+        }
+
+        // 解析文本域 → { rows: 全部有效行（含无效/重复）, submitItems: 可提交项 }
+        function bdParse(raw) {
+            const rows = [];
+            const submitItems = [];
+            const seen = {};   // url -> 首次出现的行号
+
+            bdNormalize(raw).split('\n').forEach((rawLine, i) => {
+                const lineNo = i + 1;
+                const line = rawLine.trim();
+                if (!line) return;                  // 空行忽略
+                if (line.startsWith('#')) return;   // 注释行忽略
+
+                const row = { line: lineNo, name: '', url: '', status: 'ok', reason: '' };
+                const m = line.match(BD_LINE_RE);
+                if (!m) {
+                    row.status = 'invalid';
+                    row.reason = '缺少名称（格式：名称 链接）';
+                    rows.push(row);
+                    return;
+                }
+
+                row.name = m[1].trim();
+                row.url = m[2];
+
+                if (!row.name) {
+                    row.status = 'invalid';
+                    row.reason = '名称为空';
+                } else if (!BD_URL_RE.test(row.url)) {
+                    row.status = 'invalid';
+                    row.reason = '链接必须以 http:// 或 https:// 开头';
+                } else if (Object.prototype.hasOwnProperty.call(seen, row.url)) {
+                    row.status = 'duplicate';
+                    row.reason = '与第 ' + seen[row.url] + ' 行链接重复，已跳过';
+                } else {
+                    seen[row.url] = lineNo;
+                    submitItems.push({ line: lineNo, name: row.name, url: row.url });
+                }
+                rows.push(row);
+            });
+
+            return { rows: rows, submitItems: submitItems };
+        }
+
+        // 渲染解析预览（全部使用 textContent，避免 XSS）
+        function bdRenderPreview(parsed) {
+            const tbody = document.getElementById('bdPreviewBody');
+            tbody.innerHTML = '';
+
+            parsed.rows.forEach(row => {
+                const tr = document.createElement('tr');
+                if (row.status === 'invalid') tr.className = 'bd-row-invalid';
+                if (row.status === 'duplicate') tr.className = 'bd-row-skipped';
+
+                const lineCell = document.createElement('td');
+                lineCell.textContent = row.line;
+                tr.appendChild(lineCell);
+
+                const nameCell = document.createElement('td');
+                nameCell.textContent = row.name || '-';
+                tr.appendChild(nameCell);
+
+                const urlCell = document.createElement('td');
+                urlCell.className = 'url-text';
+                urlCell.textContent = row.url
+                    ? (row.url.length > 60 ? row.url.substring(0, 60) + '...' : row.url)
+                    : '-';
+                urlCell.title = row.url;
+                tr.appendChild(urlCell);
+
+                const statusCell = document.createElement('td');
+                statusCell.className = 'bd-reason';
+                if (row.status === 'ok') statusCell.textContent = '可提交';
+                else if (row.status === 'duplicate') statusCell.textContent = '已跳过：' + row.reason;
+                else statusCell.textContent = '无效：' + row.reason;
+                tr.appendChild(statusCell);
+
+                tbody.appendChild(tr);
+            });
+
+            const invalid = parsed.rows.filter(r => r.status === 'invalid').length;
+            const dup = parsed.rows.filter(r => r.status === 'duplicate').length;
+            document.getElementById('bdParseSummary').textContent =
+                '共 ' + parsed.rows.length + ' 行 · 可提交 ' + parsed.submitItems.length +
+                ' · 无效 ' + invalid + ' · 重复 ' + dup;
+            document.getElementById('bdPreviewWrap').style.display = parsed.rows.length ? 'block' : 'none';
+        }
+
+        // 仅检查 / 预览，不提交
+        function bdPreviewOnly() {
+            const parsed = bdParse(document.getElementById('batchText').value);
+            bdRenderPreview(parsed);
+            if (!parsed.rows.length) {
+                showToast('请先粘贴任务，每行格式：名称 链接', 'error');
+            }
+        }
+
+        // 提交批次
+        async function bdSubmit() {
+            const parsed = bdParse(document.getElementById('batchText').value);
+            bdRenderPreview(parsed);
+
+            if (!parsed.rows.length) {
+                showToast('请先粘贴任务，每行格式：名称 链接', 'error');
+                return;
+            }
+            if (!parsed.submitItems.length) {
+                showToast('没有可提交的任务，请先修正标红的行', 'error');
+                return;
+            }
+            if (parsed.submitItems.length > BD_MAX_ITEMS) {
+                showToast('单次最多提交 ' + BD_MAX_ITEMS + ' 条，当前 ' +
+                          parsed.submitItems.length + ' 条，请分批提交', 'error');
+                return;
+            }
+
+            const btn = document.getElementById('bdSubmitBtn');
+            btn.disabled = true;
+            try {
+                // 未加载设置时安全降级，后端会回退全局配置
+                const s = window.xlSettings || {};
+                const resp = await fetch('/api/tasks/batch', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        items: parsed.submitItems,
+                        user_agent: s.user_agent || '',
+                        referer: s.referer || ''
+                    })
+                });
+                const r = await readJsonResponse(resp);
+
+                if (!r.ok || !r.data || !r.data.success) {
+                    showToast('批量添加失败: ' + explainApiFailure(r), 'error');
+                    return;
+                }
+                const data = r.data;
+
+                bdState.items = (data.results || []).map(r => ({
+                    seq: (r.index || 0) + 1,
+                    line: r.line,
+                    name: r.name,
+                    url: r.url,             // 用后端回传值匹配任务，避免 strip 差异
+                    taskId: r.task_id,
+                    status: r.status,       // added / skipped / failed
+                    reason: r.reason || '',
+                    progress: 0,
+                    taskStatus: r.status === 'added' ? '等待中' : '',
+                    _tr: null
+                }));
+                bdRenderBatchTable();
+
+                showToast('已提交 ' + data.total + ' 条：成功 ' + data.added +
+                          ' · 跳过 ' + data.skipped + ' · 失败 ' + data.failed);
+                loadTasks();   // 立即同步一次，复用现有轮询
+            } catch (e) {
+                showToast('批量添加失败: ' + e.message, 'error');
+            } finally {
+                btn.disabled = false;
+            }
+        }
+
+        // 构建本批次表格（仅构建一次，后续原地更新）
+        function bdRenderBatchTable() {
+            const tbody = document.getElementById('bdTaskBody');
+            tbody.innerHTML = '';
+            document.getElementById('bdResultWrap').style.display = bdState.items.length ? 'block' : 'none';
+
+            bdState.items.forEach(item => {
+                const tr = document.createElement('tr');
+
+                const seqCell = document.createElement('td');
+                seqCell.setAttribute('data-label', '序号');
+                seqCell.textContent = item.seq;
+                seqCell.title = item.taskId
+                    ? ('任务 #' + item.taskId + '（原文第 ' + item.line + ' 行）')
+                    : ('原文第 ' + item.line + ' 行');
+                tr.appendChild(seqCell);
+
+                const nameCell = document.createElement('td');
+                nameCell.setAttribute('data-label', '名称');
+                nameCell.textContent = item.name || '-';
+                tr.appendChild(nameCell);
+
+                const urlCell = document.createElement('td');
+                urlCell.setAttribute('data-label', '链接');
+                urlCell.className = 'url-text';
+                urlCell.textContent = item.url
+                    ? (item.url.length > 50 ? item.url.substring(0, 50) + '...' : item.url)
+                    : '-';
+                urlCell.title = item.url || '';
+                tr.appendChild(urlCell);
+
+                const progressCell = document.createElement('td');
+                progressCell.setAttribute('data-label', '进度');
+                const bar = document.createElement('div');
+                bar.className = 'progress-bar';
+                const fill = document.createElement('div');
+                fill.className = 'progress-fill';
+                fill.style.width = '0%';
+                bar.appendChild(fill);
+                progressCell.appendChild(bar);
+                tr.appendChild(progressCell);
+
+                const statusCell = document.createElement('td');
+                statusCell.setAttribute('data-label', '状态');
+                const badge = document.createElement('span');
+                badge.className = 'status-badge';
+                statusCell.appendChild(badge);
+                tr.appendChild(statusCell);
+
+                tbody.appendChild(tr);
+                item._tr = tr;
+                bdUpdateRow(item);
+            });
+        }
+
+        // 单行刷新：有 taskStatus 走任务状态，否则显示提交结果
+        function bdUpdateRow(item) {
+            const tr = item._tr;
+            if (!tr) return;
+            const bar = tr.querySelector('.progress-bar');
+            const fill = tr.querySelector('.progress-fill');
+            const badge = tr.querySelector('.status-badge');
+            if (!bar || !fill || !badge) return;
+
+            if (item.taskStatus) {
+                const pct = Math.max(0, Math.min(100, item.progress || 0));
+                bar.style.visibility = 'visible';
+                fill.style.width = pct + '%';
+                fill.textContent = Math.round(pct) + '%';
+                badge.className = 'status-badge ' + (BD_STATUS_CLASS[item.taskStatus] || '');
+                badge.textContent = item.taskStatus;
+                badge.title = item.reason || '';
+            } else {
+                bar.style.visibility = 'hidden';
+                fill.style.width = '0%';
+                fill.textContent = '';
+                badge.title = item.reason || '';
+                if (item.status === 'skipped') {
+                    badge.className = 'status-badge status-cancelled';
+                    badge.textContent = '已跳过';
+                } else if (item.status === 'failed') {
+                    badge.className = 'status-badge status-failed';
+                    badge.textContent = '添加失败';
+                } else {
+                    badge.className = 'status-badge';
+                    badge.textContent = '-';
+                }
+            }
+        }
+
+        // 由 loadTasks() 每次轮询调用：把任务进度同步到本批次表格（不新增定时器）
+        function bdOnTasksUpdated(tasks) {
+            if (!bdState.items.length) return;
+
+            const map = new Map();
+            (tasks || []).forEach(t => map.set(t.task_id, t));
+
+            bdState.items.forEach(item => {
+                if (!item.taskId) return;
+
+                const task = map.get(item.taskId);
+                // 任务被删除/清空，或服务重启后 task_id 被复用 → 标记已清除并保留最后进度
+                if (!task || task.url !== item.url) {
+                    item.taskStatus = '已清除';
+                    bdUpdateRow(item);
+                    return;
+                }
+
+                item.progress = task.progress || 0;
+                item.taskStatus = task.status;
+                bdUpdateRow(item);
+            });
+        }
+
+        // 清空页面（不影响正在下载的任务）
+        function bdClear() {
+            document.getElementById('batchText').value = '';
+            document.getElementById('bdPreviewBody').innerHTML = '';
+            document.getElementById('bdPreviewWrap').style.display = 'none';
+            document.getElementById('bdParseSummary').textContent = '';
+            document.getElementById('bdTaskBody').innerHTML = '';
+            document.getElementById('bdResultWrap').style.display = 'none';
+            bdState.items = [];
+            showToast('已清空页面（不会取消正在下载的任务）');
         }
 
         // ========== 批量重命名功能 ==========
@@ -2007,9 +2610,9 @@
         window.onload = function() {
             loadTasks();
             loadSettings();
-            
-            // 每秒刷新一次任务列表
-            setInterval(loadTasks, 1000);
+
+            // 每 3 秒刷新一次任务列表（批量下载页的进度表共用这一次轮询）
+            setInterval(loadTasks, TASK_POLL_INTERVAL_MS);
         };
     </script>
 </body>
