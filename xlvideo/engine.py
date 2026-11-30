@@ -1,5 +1,6 @@
 import os
 import re
+import shutil
 import subprocess
 import threading
 from enum import Enum
@@ -7,6 +8,7 @@ from typing import Optional, Callable
 
 from xlvideo.config import ConfigManager
 from xlvideo.logger import LogManager
+from xlvideo.tools_manager import build_child_env, resolve_tool
 
 
 def sanitize_filename(name: str, max_bytes: int = 200) -> str:
@@ -32,6 +34,18 @@ def sanitize_filename(name: str, max_bytes: int = 200) -> str:
     if len(encoded) > max_bytes:
         name = encoded[:max_bytes].decode('utf-8', errors='ignore')
     return name
+
+
+def build_temp_output_path(final_path: str) -> str:
+    """生成保留原扩展名的临时输出路径。
+
+    ffmpeg 依据输出文件名最后一个扩展名推断封装格式；直接写 ``xxx.mp4.tmp``
+    会以 ``.tmp`` 结尾，导致转码失败（Unable to choose an output format）。
+    """
+    base, ext = os.path.splitext(final_path)
+    if ext:
+        return f'{base}.tmp{ext}'
+    return final_path + '.tmp'
 
 
 class DownloadStatus(Enum):
@@ -202,7 +216,8 @@ class DownloadEngine:
         """
         save_dir = self.config.get_save_directory()
         cookies_file = self.config.get_cookies_file()
-        ffmpeg_path = self.config.get_ffmpeg_path()
+        # 统一解析：运行时工具目录 → config.ini → PATH（含下载前按需安装的新路径）
+        ffmpeg_path = resolve_tool('ffmpeg', self.config)
         
         # 构建 yt-dlp 命令
         cmd = ['yt-dlp']
@@ -225,8 +240,9 @@ class DownloadEngine:
         if cookies_file and os.path.exists(cookies_file):
             cmd.extend(['--cookies', cookies_file])
         
-        # 添加 FFmpeg 路径（如果配置了）
-        if ffmpeg_path:
+        # 透传 FFmpeg 位置：显式路径（运行时工具目录/配置）才传给 yt-dlp；
+        # 裸名 'ffmpeg' 表示走系统 PATH，yt-dlp 自身可解析，无需重复指定。
+        if ffmpeg_path and (os.sep in ffmpeg_path or '/' in ffmpeg_path):
             cmd.extend(['--ffmpeg-location', ffmpeg_path])
         
         # 透传 webhook 抓取到的请求头（防盗链站点必需，如 Referer）
@@ -248,7 +264,8 @@ class DownloadEngine:
                 stderr=subprocess.STDOUT,
                 text=True,
                 encoding='utf-8',
-                errors='ignore'
+                errors='ignore',
+                env=build_child_env()
             )
             
             # 读取输出并解析进度
@@ -314,6 +331,17 @@ class DownloadEngine:
         save_dir = self.config.get_save_directory()
         n_m3u8dl_re_path = self.config.get_n_m3u8dl_re_path()
         
+        # N_m3u8DL-RE 启动时会强制检查 ffmpeg，找不到直接抛 FileNotFoundException。
+        # 运行时下载的 ffmpeg 位于 XLVIDEO_TOOLS_DIR，不在系统 PATH 中，必须显式传入或注入 PATH。
+        ffmpeg_path = resolve_tool('ffmpeg', self.config)
+        ffmpeg_is_explicit = bool(ffmpeg_path) and (os.sep in ffmpeg_path or '/' in ffmpeg_path)
+        if not ffmpeg_is_explicit and shutil.which('ffmpeg', path=build_child_env().get('PATH', '')) is None:
+            message = '未检测到 FFmpeg，m3u8 下载依赖 ffmpeg。请先在主页状态条点击「下载 FFmpeg」，完成后再重试'
+            task.error_message = message
+            task.update_status(DownloadStatus.FAILED)
+            self.logger.error(f"任务 {task.task_id}: {message}")
+            return
+        
         # 使用自定义名称（先净化），如果没有则使用默认名称
         video_name = sanitize_filename(task.custom_name) if task.custom_name else f"video_{task.task_id}"
         
@@ -330,6 +358,10 @@ class DownloadEngine:
             '--auto-select',  # 自动选择最佳质量
             '--binary-merge',  # 二进制合并
         ])
+        
+        # 显式指定 ffmpeg：避免 N_m3u8DL-RE 仅从 PATH 查找时找不到 /app/tools 下的二进制
+        if ffmpeg_is_explicit:
+            cmd.extend(['--ffmpeg-binary-path', ffmpeg_path])
         
         # 透传 webhook 抓取到的请求头（防盗链站点必需）
         for key, value in (task.headers or {}).items():
@@ -354,10 +386,13 @@ class DownloadEngine:
                 stderr=subprocess.STDOUT,
                 text=True,
                 encoding='utf-8',
-                errors='ignore'
+                errors='ignore',
+                env=build_child_env()
             )
             
             # 读取输出并解析进度
+            key_error = False
+            key_error_detail = ''
             for line in task.process.stdout:
                 if not task.should_resume():
                     break
@@ -375,6 +410,16 @@ class DownloadEngine:
                         if progress_callback:
                             progress_callback(task.task_id, progress)
                 elif line:
+                    # 密钥获取失败后继续下载只会得到无法解密的文件，立即终止避免浪费时间
+                    if 'Failed to get KEY' in line or '获取KEY失败' in line:
+                        key_error = True
+                        key_error_detail = line[:200]
+                        self.logger.error(
+                            f"任务 {task.task_id}: N_m3u8DL-RE 无法获取密钥，终止下载 - {key_error_detail}"
+                        )
+                        if task.process and task.process.poll() is None:
+                            task.process.terminate()
+                            break
                     # 仅记录非进度行，避免进度刷新刷爆日志
                     self.logger.debug(f"N_m3u8DL-RE 输出: {line[:300]}")
             
@@ -385,6 +430,13 @@ class DownloadEngine:
                 self.logger.info(f"任务 {task.task_id} 已取消")
             elif task.get_status() == DownloadStatus.PAUSED:
                 self.logger.info(f"任务 {task.task_id} 已暂停")
+            elif key_error:
+                task.update_status(DownloadStatus.FAILED)
+                task.error_message = (
+                    'N_m3u8DL-RE 无法获取 AES-128 密钥，下载已中止。'
+                    '请确认密钥地址可访问，或检查播放列表的加密方式'
+                )
+                self.logger.error(f"任务 {task.task_id}: {task.error_message}")
             elif return_code == 0:
                 task.update_progress(100.0)
 
@@ -498,15 +550,13 @@ class DownloadEngine:
                 task.update_status(DownloadStatus.COMPLETED)
                 return
                 
-            # 检查FFmpeg是否可用
-            ffmpeg_path = self.config.get_ffmpeg_path()
-            if not ffmpeg_path or not os.path.exists(ffmpeg_path):
-                # 尝试使用系统PATH中的ffmpeg
-                ffmpeg_path = 'ffmpeg'
+            # 统一解析 FFmpeg 路径：运行时工具目录 → config.ini → PATH
+            ffmpeg_path = resolve_tool('ffmpeg', self.config)
                 
             # 构建输出文件路径（先转码到临时文件，成功后再替换，避免转换失败破坏原文件）
             output_file = os.path.splitext(video_file)[0] + '.mp4'
-            temp_output = output_file + '.tmp'
+            # 保留 .mp4 扩展名，避免 ffmpeg 从 .tmp 无法推断封装格式
+            temp_output = build_temp_output_path(output_file)
             self.logger.info(f"任务 {task.task_id}: 开始将 {file_ext} 转换为 MP4...")
             self.logger.info(f"源文件: {video_file}")
             self.logger.info(f"目标文件: {output_file}")
@@ -528,7 +578,8 @@ class DownloadEngine:
                 stderr=subprocess.STDOUT,
                 text=True,
                 encoding='utf-8',
-                errors='ignore'
+                errors='ignore',
+                env=build_child_env()
             )
 
             if result.returncode == 0 and os.path.exists(temp_output):

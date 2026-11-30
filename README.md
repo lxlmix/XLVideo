@@ -115,13 +115,53 @@ python desktop_app.py
 ## Docker 部署
 
 ```bash
-# 1. 创建配置文件
-cp config.ini.example config.ini
+# 1. 创建配置目录并放入配置文件
+mkdir -p config
+cp config.ini.example config/config.ini
 
-# 2. 编辑 config.ini 配置保存目录等
+# 2. 编辑 config/config.ini 配置保存目录等
+#    如需 cookies，把 txt 文件也放进 config/ 目录，Web 设置页可点「浏览」选择
 # 3. 启动服务
 docker compose up -d
+
+# 4. 首次使用：浏览器打开 http://localhost:5000 ，主页顶部会显示 FFmpeg 状态条。
+#    若提示「未检测到」，点「下载 FFmpeg」即会把 ffmpeg/ffprobe 下载到 ./tools/
+#    （持久化卷，重建镜像不会丢失）。下载进度实时显示，完成后状态条变绿。
 ```
+
+> **迁移提示**：旧版本使用根目录的 `config.ini`。升级后请手动将其移动到 `config/config.ini`，
+> 否则容器内会在 `/app/config/` 生成一份默认配置，原有设置不会自动继承。
+>
+> **FFmpeg 运行时下载**：为控制镜像体积（约从 527 MB 降至 176 MB），镜像不再内置 ffmpeg/ffprobe。
+> 首次使用时在 Web 主页点「下载 FFmpeg」，二进制由 FFmpeg-Builds 官方 GPL 静态构建下载，
+> 经过固定 SHA256 校验后写入持久化卷 `./tools:/app/tools`。下载按钮仅在 Docker 端（检测到
+> `XLVIDEO_TOOLS_DIR`）显示；桌面端仍需自行安装 FFmpeg 并加入 PATH，或在 `config.ini` 的
+> `[ffmpeg] ffmpeg_path` 中指定路径。
+>
+> **下载源策略**：主页状态条的「镜像地址」输入框可留空或填写自定义前缀（提供三个加速地址
+> 作为快捷选项）。**留空**时按顺序尝试 `https://gh-proxy.com` → `https://ghproxy.net` →
+> `https://ghp.ci` → 环境变量镜像 → GitHub 官方，任一失败（网络错误、HTTP 错误或 SHA256
+> 校验不符）自动切换下一个。**填写后仅使用该镜像**作为唯一来源，失败即报错不自动换源，
+> 便于自行控制；输入框支持粘贴任意镜像前缀（如 `https://your-mirror.example`）。
+> 所有来源共用同一 SHA256 校验值，内容不符即丢弃文件。状态条显示当前正在尝试的源域名，
+> 日志（`logs/xlvideo.log`）按「阶段 + 耗时 + 已收字节」记录，便于定位卡点。
+>
+> **取消下载**：下载过程中状态条会显示「取消下载」按钮，点击后中断流式读取并清理临时文件，
+> 状态变为「已取消」，可重新选择镜像后再次下载。取消是协作式中断：若正卡在连接建立阶段，
+> 最长需等待 HTTP 连接超时（10 秒）后生效。
+>
+> 网络完全不通时，可手动把 `ffmpeg` 与 `ffprobe`（linux-x64 静态构建）放入 `./tools/` 目录后点「重新检测」。
+>
+> **m3u8 下载依赖 FFmpeg**：N_m3u8DL-RE 启动时会强制检查 ffmpeg，未安装时任务会直接失败并提示先下载，
+> 不会启动下载进程。后端已将 `XLVIDEO_TOOLS_DIR` 注入子进程 PATH，并通过 `--ffmpeg-binary-path`
+> 显式传入 ffmpeg 路径，因此只要主页状态条显示「已就绪」，m3u8、yt-dlp 与剪辑功能都可直接使用。
+>
+> **N_m3u8DL-RE 版本固定为 v0.5.1-beta**：v0.6.0-beta 在含 `#EXT-X-KEY:METHOD=NONE` 的播放列表上
+> 存在回归缺陷，会误报 `Failed to get KEY`（NullReferenceException），导致 AES-128 视频无法解密。
+> v0.5.1 实测可正常解析、解密与 MP4 混流，请勿自行升级到 0.6.0。
+>
+> **Web 服务**：容器内使用 Waitress（生产 WSGI 服务器）启动，避免 Flask 开发服务器的警告。
+> 桌面端仍使用 Flask 内置服务器，单机自用无影响。
 
 ### docker-compose.yml 参考
 
@@ -135,11 +175,15 @@ services:
     volumes:
       - ./downloads:/app/downloads
       - ./logs:/app/logs
-      - ./config.ini:/app/config.ini
+      - ./config:/app/config
+      - ./tools:/app/tools
     restart: unless-stopped
     environment:
       - TZ=Asia/Shanghai
+      - XLVIDEO_CONFIG_DIR=/app/config
       - XLVIDEO_ALLOWED_DIRS=/app/downloads,/data
+      - XLVIDEO_TOOLS_DIR=/app/tools
+      # - XLVIDEO_FFMPEG_MIRROR=https://gh-proxy.com  # 可选：GitHub 下载镜像前缀
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:5000/health"]
       interval: 30s
@@ -159,8 +203,19 @@ services:
 配置文件包含本机路径，**不纳入版本控制**。首次使用请复制模板：
 
 ```bash
+# 桌面端：项目根目录
 cp config.ini.example config.ini
+
+# Docker：配置目录（compose 挂载 ./config:/app/config）
+mkdir -p config
+cp config.ini.example config/config.ini
 ```
+
+**路径规则**：
+
+- **Docker**：通过环境变量 `XLVIDEO_CONFIG_DIR=/app/config` 指定，读取 `/app/config/config.ini`；cookies txt 同样放在该目录，可在设置页点「浏览」选择。
+- **桌面端**：未设置该环境变量时读取项目根目录的 `config.ini`，与旧版一致。
+- **保存目录**：`save_directory` 为相对路径（如 `video`）时，以默认保存目录为基准解析——Docker 得到 `/app/downloads/video`，桌面端得到 `<项目根>/downloads/video`；绝对路径原样使用。可在设置页输入子文件夹后点「应用子目录」。
 
 ### 配置项
 
@@ -225,13 +280,14 @@ XLVideo/
 │   ├── logger.py           # 日志管理（单例）
 │   └── m3u8_tool.py        # m3u8 链接解析
 ├── templates/
-│   └── index.html          # Web 前端（主页 + 批量下载 + 批量重命名 + 设置）
+│   └── index.html          # Web 前端（主页 + 批量下载 + 批量重命名 + 视频剪辑 + 设置）
 ├── web_app.py              # Flask Web 服务
 ├── desktop_app.py          # PyQt6 桌面应用
 ├── docker-compose.yml      # Docker 部署编排
 ├── Dockerfile              # Docker 镜像构建
 ├── config.ini.example      # 配置文件模板
-├── requirements.txt        # Python 依赖
+├── requirements.txt        # Python 依赖（桌面端，含 PyQt6/playwright）
+├── requirements-web.txt    # Web 镜像依赖（不含 PyQt6/playwright，含 waitress）
 └── LICENSE                 # MIT 许可证
 ```
 

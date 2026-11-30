@@ -9,8 +9,12 @@ services:
       - ./downloads:/app/downloads
       # 挂载日志目录到宿主机
       - ./logs:/app/logs
-      # 挂载配置文件到宿主机（方便修改，先复制 config.ini.example 为 config.ini）
-      - ./config.ini:/app/config.ini
+      # 挂载配置目录到宿主机（config.ini 与 cookies txt 同处此目录）
+      # 迁移提示：首次使用请把宿主机 config.ini 移入 ./config/ 目录，
+      # 否则容器内会生成一份默认配置，旧设置不会自动继承。
+      - ./config:/app/config
+      # 挂载外部工具目录到宿主机（ffmpeg / ffprobe 运行时下载至此，重建镜像不丢失）
+      - ./tools:/app/tools
       # 如需自定义保存目录，将宿主机目录挂载到容器内的任意路径（例如 /data），
       # 并把该路径加入下方 XLVIDEO_ALLOWED_DIRS，Web 端设置界面的下拉框即可选择。
       # - /your/host/path:/data
@@ -20,6 +24,12 @@ services:
       - XLVIDEO_HOST=0.0.0.0
       # 镜像内可访问的保存目录白名单（逗号分隔），Web 端只能从中选择，避免填写宿主机无法访问的路径
       - XLVIDEO_ALLOWED_DIRS=/app/downloads,/data
+      # ffmpeg / ffprobe 运行时安装目录（与上方 ./tools 挂载对应）
+      - XLVIDEO_TOOLS_DIR=/app/tools
+      # 下载源默认依次尝试 gh-proxy.com → ghproxy.net → ghp.ci，全部失败才回退 GitHub 官方；
+      # 如需追加自定义镜像，取消下方注释（会插在加速地址与官方地址之间作为额外候选）。
+      # 无论使用何种镜像，后端都会校验固定 SHA256，内容不一致即拒绝安装并切换下一源。
+      # - XLVIDEO_FFMPEG_MIRROR=https://your-mirror.example
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:5000/health"]
       interval: 30s

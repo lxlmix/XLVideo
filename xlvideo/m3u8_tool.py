@@ -1,7 +1,6 @@
 import re
 import requests
 from urllib.parse import urljoin, urlparse
-from playwright.async_api import async_playwright
 import json
 
 
@@ -119,7 +118,17 @@ class M3U8Parser:
             return None
 
     async def fetch_with_playwright_intercept(self, url):
-        """使用Playwright拦截网络请求获取m3u8链接"""
+        """使用Playwright拦截网络请求获取m3u8链接
+
+        Playwright 采用延迟导入：Web 镜像不含该依赖，此时优雅返回空结果，
+        由 requests 静态抓取路径承担；桌面端已安装时行为不变。
+        """
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError:
+            print("当前环境未安装 Playwright，跳过网络拦截抓取（静态页面抓取仍可用）")
+            return None, []
+
         m3u8_links = []
         browser = None
         page = None

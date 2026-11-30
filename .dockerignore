@@ -39,6 +39,10 @@ logs/
 # 下载文件
 downloads/
 
+# 运行时下载的工具二进制（ffmpeg/ffprobe，约 100MB；必须排除，
+# 否则 COPY . . 会把宿主机已下载的文件打进镜像，抵消瘦身效果）
+tools/
+
 # 操作系统
 .DS_Store
 Thumbs.db
@@ -47,6 +51,10 @@ Thumbs.db
 docker-compose.override.yml
 Dockerfile
 docker-compose.yml
+
+# 版本控制与工作区元数据（无需进入构建上下文）
+.git/
+.workbuddy/
 
 # 测试
 .pytest_cache/

@@ -25,9 +25,17 @@ class ConfigManager:
         # 保护配置文件的写入（多个请求线程并发保存设置时防止写坏文件）
         self._write_lock = threading.Lock()
         
-        # 获取配置文件路径（与主程序同目录）
-        config_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'config.ini')
-        
+        # 配置文件路径：
+        # - Docker 通过 XLVIDEO_CONFIG_DIR=/app/config 指定，config.ini 与 cookies txt 同处该目录
+        # - 桌面端未设置该环境变量，保持项目根目录 config.ini，旧配置不失效
+        config_dir = os.getenv('XLVIDEO_CONFIG_DIR', '').strip()
+        if config_dir:
+            config_dir = os.path.abspath(config_dir)
+            os.makedirs(config_dir, exist_ok=True)
+            config_path = os.path.join(config_dir, 'config.ini')
+        else:
+            config_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'config.ini')
+
         # 如果配置文件不存在，创建默认配置
         if not os.path.exists(config_path):
             self._create_default_config(config_path)
@@ -122,23 +130,55 @@ class ConfigManager:
             with open(self.config_path, 'w', encoding='utf-8') as f:
                 self._config.write(f)
     
+    def get_default_save_dir(self):
+        """获取默认保存目录（项目根/downloads），同时作为相对路径的解析基准"""
+        return os.path.join(os.path.dirname(os.path.dirname(__file__)), 'downloads')
+
     def get_save_directory(self):
-        """获取下载保存目录"""
+        """获取下载保存目录
+
+        绝对路径原样使用；相对路径以默认保存目录为基准解析。
+        例如 Docker 下输入 video -> /app/downloads/video，输入 ./downloads -> /app/downloads。
+        """
         save_dir = self.get('download', 'save_directory', './downloads')
-        
-        # 如果是相对路径，转换为绝对路径
-        if not os.path.isabs(save_dir):
-            save_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), save_dir)
-        
+
+        if os.path.isabs(save_dir):
+            resolved = save_dir
+        else:
+            rel = str(save_dir).strip().replace('\\', '/')
+            while rel.startswith('./'):
+                rel = rel[2:]
+            base = self.get_default_save_dir()
+            # 兼容历史默认值 './downloads'：等价于默认保存目录本身
+            resolved = base if rel in ('', 'downloads') else os.path.join(base, rel)
+
         # 确保目录存在
-        os.makedirs(save_dir, exist_ok=True)
-        
-        return save_dir
+        os.makedirs(resolved, exist_ok=True)
+        return resolved
     
     def get_max_concurrent_tasks(self):
         """获取最大并发任务数"""
         return self.getint('download', 'max_concurrent_tasks', 3)
     
+    def get_config_dir(self):
+        """获取配置文件所在目录（cookies txt 的默认位置）"""
+        return os.path.dirname(os.path.abspath(self.config_path))
+
+    def list_cookie_files(self):
+        """列出配置目录下的 txt 文件（供设置页 Cookies 选择器使用）"""
+        config_dir = self.get_config_dir()
+        files = []
+        try:
+            for name in os.listdir(config_dir):
+                if not name.lower().endswith('.txt'):
+                    continue
+                full = os.path.join(config_dir, name)
+                if os.path.isfile(full):
+                    files.append(full)
+        except OSError:
+            pass
+        return sorted(files)
+
     def get_cookies_file(self):
         """获取 cookies 文件路径"""
         return self.get('cookies', 'cookies_file', '')

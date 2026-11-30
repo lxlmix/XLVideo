@@ -7,49 +7,38 @@ RUN sed -i 's/deb.debian.org/mirrors.aliyun.com/g' /etc/apt/sources.list.d/debia
     echo "deb http://mirrors.aliyun.com/debian/ bookworm main contrib non-free" > /etc/apt/sources.list && \
     echo "deb http://mirrors.aliyun.com/debian-security/ bookworm-security main" >> /etc/apt/sources.list
 
+# 仅安装运行时依赖：curl 供 docker-compose healthcheck 使用。
+# ffmpeg / ffprobe 不再构建进镜像（apt 版会拖入约 480 MB 的 mesa/LLVM/语音合成依赖链），
+# 改为首次使用时由 Web 界面按需下载到持久化卷 /app/tools（见 XLVIDEO_TOOLS_DIR）。
+# 已移除 Playwright/Chromium 及其专用系统库（libnss3/libatk/libgbm1/libasound2 等），
+# 容器内的页面抓取退化为 requests 静态 HTML 提取；桌面端能力不受影响。
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    wget \
     curl \
-    ffmpeg \
-    libicu-dev \
-    libnss3 \
-    libnspr4 \
-    libatk1.0-0 \
-    libatk-bridge2.0-0 \
-    libcups2 \
-    libdrm2 \
-    libdbus-1-3 \
-    libxkbcommon0 \
-    libxcomposite1 \
-    libxdamage1 \
-    libxfixes3 \
-    libxrandr2 \
-    libgbm1 \
-    libpango-1.0-0 \
-    libcairo2 \
-    libasound2 \
-    libatspi2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
-# 下载并安装 N_m3u8DL-RE（Linux 最新版本）
-# 注意：从 GitHub Releases 官方直链下载（勿改用第三方代理）。
+# 下载并安装 N_m3u8DL-RE
+# 固定 v0.5.1-beta：v0.6.0-beta 在含 "#EXT-X-KEY:METHOD=NONE" 的播放列表上
+# 会误报 "Failed to get KEY, ignore.: Object reference not set..."（NullReferenceException），
+# 导致 AES-128 密钥无法获取、下载失败。v0.5.1 实测可正常解析、解密与 MP4 混流。
 # 版本更新时请同步修改下方 URL，并建议校验 SHA256 后使用。
-RUN wget --tries=3 --retry-connrefused --waitretry=10 \
-    https://github.com/nilaoda/N_m3u8DL-RE/releases/download/v0.5.1-beta/N_m3u8DL-RE_v0.5.1-beta_linux-x64_20251029.tar.gz \
-    && tar -xzf N_m3u8DL-RE_v0.5.1-beta_linux-x64_20251029.tar.gz \
-    && mv N_m3u8DL-RE /usr/local/bin/ \
+RUN curl -fL --retry 3 --retry-connrefused \
+    -o /tmp/N_m3u8DL-RE.tar.gz \
+    https://gh-proxy.com/https://github.com/nilaoda/N_m3u8DL-RE/releases/download/v0.5.1-beta/N_m3u8DL-RE_v0.5.1-beta_linux-x64_20251029.tar.gz \
+    && echo '2acce91b64af3ee676a32d1002e1382840d81f430e1b7f8d5b151ce1eb6fb590  /tmp/N_m3u8DL-RE.tar.gz' | sha256sum -c - \
+    && tar -xzf /tmp/N_m3u8DL-RE.tar.gz -C /tmp \
+    && mv /tmp/N_m3u8DL-RE /usr/local/bin/ \
     && chmod +x /usr/local/bin/N_m3u8DL-RE \
-    && rm N_m3u8DL-RE_v0.5.1-beta_linux-x64_20251029.tar.gz
+    && rm -f /tmp/N_m3u8DL-RE.tar.gz
 
-# 复制依赖文件（Playwright 已在 requirements.txt 中声明，统一安装）
-COPY requirements.txt .
+# Web 端依赖单独声明，不含 PyQt6 / playwright
+COPY requirements-web.txt .
 
-RUN pip install --no-cache-dir -r requirements.txt && \
-    playwright install --with-deps chromium
+RUN pip install --no-cache-dir -r requirements-web.txt \
+    -i https://mirrors.aliyun.com/pypi/simple
 
 COPY . .
 
-RUN mkdir -p downloads logs
+RUN mkdir -p downloads logs config tools
 
 EXPOSE 5000
 
@@ -59,5 +48,16 @@ ENV FLASK_APP=web_app.py
 
 # 默认只监听本机；对外提供服务时通过 XLVIDEO_HOST=0.0.0.0 覆盖
 ENV XLVIDEO_HOST=0.0.0.0
+ENV XLVIDEO_PORT=5000
+# 配置文件与 cookies txt 统一放在 /app/config（compose 挂载 ./config:/app/config）
+ENV XLVIDEO_CONFIG_DIR=/app/config
+# ffmpeg / ffprobe 运行时下载到该目录（compose 挂载 ./tools:/app/tools）
+# Web 界面提供检测与一键下载；国内网络可通过 XLVIDEO_FFMPEG_MIRROR 指定镜像前缀。
+ENV XLVIDEO_TOOLS_DIR=/app/tools
+# 让运行时下载的 ffmpeg/ffprobe 对 N_m3u8DL-RE、yt-dlp 等子进程直接可见。
+# 仅设置 XLVIDEO_TOOLS_DIR 不会自动进入 PATH，N_m3u8DL-RE 会报 ffmpeg not found。
+ENV PATH=/app/tools:${PATH}
 
-CMD ["python", "web_app.py"]
+# 使用 Waitress 生产 WSGI 服务器启动，消除 Flask 开发服务器警告。
+# --call 调用 create_app() 工厂；监听地址/端口沿用环境变量。
+CMD ["sh", "-c", "waitress-serve --listen=${XLVIDEO_HOST}:${XLVIDEO_PORT} --call web_app:create_app"]

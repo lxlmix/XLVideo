@@ -10,6 +10,8 @@ from flask_cors import CORS
 from xlvideo.config import ConfigManager
 from xlvideo.logger import LogManager
 from xlvideo.task_manager import TaskManager
+from xlvideo.clip import ClipTaskManager, ClipTask, ClipMode, ClipStatus, ClipProcessor
+from xlvideo.tools_manager import ToolsManager
 
 
 def create_app():
@@ -21,6 +23,10 @@ def create_app():
     config = ConfigManager()
     logger = LogManager()
     task_manager = TaskManager()
+    clip_manager = ClipTaskManager()
+    tools_manager = ToolsManager()
+    # 启动时静默检测一次外部工具，前端轮询只读缓存；不阻塞启动流程
+    tools_manager.detect()
     
     logger.info("Web 端应用启动")
 
@@ -376,11 +382,22 @@ def create_app():
             'cookies_file': config.get_cookies_file(),
             'convert_to_mp4': config.get_convert_to_mp4(),
             'user_agent': config.get_user_agent(),
-            'referer': config.get_referer()
+            'referer': config.get_referer(),
+            'config_dir': config.get_config_dir(),
+            'cookie_files': config.list_cookie_files()
         }
         return jsonify({
             'success': True,
             'settings': settings
+        })
+
+    @app.route('/api/config/files', methods=['GET'])
+    def get_config_files():
+        """列出配置目录下的 txt 文件（供 Cookies 选择器使用）"""
+        return jsonify({
+            'success': True,
+            'config_dir': config.get_config_dir(),
+            'files': config.list_cookie_files()
         })
 
     @app.route('/api/settings', methods=['POST'])
@@ -783,6 +800,279 @@ def create_app():
             'errors': errors,
             'total': len(rename_plan)
         })
+
+    # ==================== 视频剪辑（批量裁剪 + 软字幕）====================
+
+    def _parse_clip_number(value, field_name, allow_zero=True):
+        """解析剪辑秒数参数，返回 (float, 错误信息)"""
+        if value is None or str(value).strip() == '':
+            return 0.0, None
+        try:
+            num = float(value)
+        except (ValueError, TypeError):
+            return None, f'{field_name}必须是数字'
+        if num < 0 or (num == 0 and not allow_zero):
+            return None, f'{field_name}必须大于0'
+        return num, None
+
+    def _parse_bool(value, default=False):
+        """解析前端布尔开关，兼容 true/false 字符串与 1/0"""
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        return str(value).strip().lower() in ('1', 'true', 'yes', 'on')
+
+    @app.route('/api/clip/preview', methods=['POST'])
+    def clip_preview():
+        """预检剪辑参数：校验时长、裁剪秒数、查找同名字幕"""
+        data = request.get_json(silent=True) or {}
+        items = data.get('items', [])
+        if not isinstance(items, list) or not items:
+            return jsonify({'success': False, 'error': '文件列表不能为空'}), 400
+        if len(items) > MAX_BATCH_ITEMS:
+            return jsonify({'success': False, 'error': f'单次最多处理 {MAX_BATCH_ITEMS} 个文件'}), 400
+
+        processor = clip_manager.processor
+        results = []
+        for item in items:
+            if not isinstance(item, dict):
+                results.append({'error': '无效的文件项'})
+                continue
+            path = (item.get('path') or '').strip()
+            real_path, err = _validate_path(path)
+            if err:
+                results.append({'path': path, 'error': err})
+                continue
+            if not os.path.isfile(real_path):
+                results.append({'path': real_path, 'error': '文件不存在'})
+                continue
+
+            entry = {'path': real_path, 'name': os.path.basename(real_path)}
+
+            # 裁剪秒数校验
+            start, start_err = _parse_clip_number(item.get('trim_start'), '开头裁剪秒数')
+            end, end_err = _parse_clip_number(item.get('trim_end'), '结尾裁剪秒数')
+            if start_err or end_err:
+                entry['error'] = start_err or end_err
+                results.append(entry)
+                continue
+            entry['trim_start'] = start
+            entry['trim_end'] = end
+
+            # 字幕开关（逐文件覆盖批次默认值）
+            enable_sub = _parse_bool(item.get('enable_subtitle', data.get('enable_subtitle', False)))
+            entry['enable_subtitle'] = enable_sub
+
+            # 裁剪秒数均为 0 且字幕开关关闭：无可执行操作
+            if start == 0 and end == 0 and not enable_sub:
+                entry['error'] = '请至少启用字幕或设置裁剪秒数'
+                results.append(entry)
+                continue
+
+            # ffprobe 时长探测
+            try:
+                duration = processor.get_duration(real_path)
+                entry['duration'] = round(duration, 2)
+                if start + end >= duration:
+                    entry['error'] = (
+                        f'裁剪时间无效：开头 {start} 秒 + 结尾 {end} 秒 '
+                        f'已超出视频时长 {duration:.2f} 秒'
+                    )
+            except Exception as e:
+                entry['error'] = str(e)
+                results.append(entry)
+                continue
+
+            # 同名字幕查找：仅在字幕开关开启时才有意义
+            if enable_sub:
+                all_subs = processor.find_all_subtitles(real_path)
+                if all_subs:
+                    selected = all_subs[0]  # 已按优先级排序
+                    entry['subtitle_path'] = selected
+                    entry['subtitle_name'] = os.path.basename(selected)
+                    if len(all_subs) > 1:
+                        entry['warning'] = (
+                            f'发现 {len(all_subs)} 个同名字幕，已选用 {os.path.basename(selected)}'
+                        )
+                else:
+                    entry['subtitle_path'] = None
+                    entry['warning'] = '已启用字幕但未找到同名字幕文件，将仅执行裁剪'
+            else:
+                entry['subtitle_path'] = None
+
+            results.append(entry)
+
+        return jsonify({'success': True, 'results': results})
+
+    @app.route('/api/clip/tasks', methods=['POST'])
+    def clip_add_tasks():
+        """批量提交剪辑任务"""
+        data = request.get_json(silent=True) or {}
+        items = data.get('items', [])
+        if not isinstance(items, list) or not items:
+            return jsonify({'success': False, 'error': '文件列表不能为空'}), 400
+        if len(items) > MAX_BATCH_ITEMS:
+            return jsonify({'success': False, 'error': f'单次最多处理 {MAX_BATCH_ITEMS} 个文件'}), 400
+
+        mode_value = (data.get('mode') or ClipMode.STREAM_COPY.value).strip()
+        try:
+            mode = ClipMode(mode_value)
+        except ValueError:
+            return jsonify({'success': False, 'error': '无效的处理模式'}), 400
+
+        processor = clip_manager.processor
+        results = []
+        valid_count = 0
+
+        for item in items:
+            if not isinstance(item, dict):
+                results.append({'success': False, 'error': '无效的文件项'})
+                continue
+
+            path = (item.get('path') or '').strip()
+            real_path, err = _validate_path(path)
+            if err:
+                results.append({'path': path, 'success': False, 'error': err})
+                continue
+            if not os.path.isfile(real_path):
+                results.append({'path': real_path, 'success': False, 'error': '文件不存在'})
+                continue
+
+            # 逐文件参数覆盖：优先 item 内的值，否则用批次默认值
+            start, start_err = _parse_clip_number(
+                item.get('trim_start', data.get('trim_start', 0)), '开头裁剪秒数'
+            )
+            end, end_err = _parse_clip_number(
+                item.get('trim_end', data.get('trim_end', 0)), '结尾裁剪秒数'
+            )
+            if start_err or end_err:
+                results.append({'path': real_path, 'success': False, 'error': start_err or end_err})
+                continue
+
+            # 字幕开关（逐文件覆盖批次默认值）
+            enable_sub = _parse_bool(item.get('enable_subtitle', data.get('enable_subtitle', False)))
+
+            # 无裁剪且未启用字幕：无可执行操作
+            if start == 0 and end == 0 and not enable_sub:
+                results.append({
+                    'path': real_path, 'success': False,
+                    'error': '请至少启用字幕或设置裁剪秒数'
+                })
+                continue
+
+            # 逐文件模式覆盖
+            item_mode_value = item.get('mode') or mode_value
+            try:
+                item_mode = ClipMode(item_mode_value)
+            except ValueError:
+                results.append({'path': real_path, 'success': False, 'error': '无效的处理模式'})
+                continue
+
+            try:
+                duration = processor.get_duration(real_path)
+                if start + end >= duration:
+                    results.append({
+                        'path': real_path, 'success': False,
+                        'error': f'裁剪时间无效：开头 {start} 秒 + 结尾 {end} 秒已超出视频时长 {duration:.2f} 秒'
+                    })
+                    continue
+            except Exception as e:
+                results.append({'path': real_path, 'success': False, 'error': str(e)})
+                continue
+
+            # 字幕：仅在开关开启时查找/校验，关闭则不携带任何字幕参数
+            subtitle_path = None
+            warning = ''
+            if enable_sub:
+                subtitle_path = (item.get('subtitle_path') or '').strip() or processor.find_subtitle(real_path)
+                if subtitle_path:
+                    sub_real, sub_err = _validate_path(subtitle_path)
+                    if sub_err or not os.path.isfile(sub_real or ''):
+                        subtitle_path = None
+                        warning = '指定的字幕文件不存在，将仅执行裁剪'
+                    else:
+                        subtitle_path = sub_real
+                else:
+                    warning = '已启用字幕但未找到同名字幕文件，将仅执行裁剪'
+
+            output_path = processor.build_output_path(real_path, clip_manager.used_output_paths)
+            task = ClipTask(
+                task_id=clip_manager._get_next_task_id(),
+                input_path=real_path,
+                trim_start=start,
+                trim_end=end,
+                mode=item_mode,
+                subtitle_path=subtitle_path,
+                output_path=output_path,
+                duration=duration,
+                enable_subtitle=enable_sub,
+            )
+            task.warning_message = warning
+            clip_manager.add_task(task)
+            valid_count += 1
+            results.append({
+                'path': real_path, 'success': True,
+                'task_id': task.task_id, 'output_path': output_path,
+                'warning': warning,
+            })
+
+        return jsonify({
+            'success': valid_count > 0,
+            'submitted': valid_count,
+            'results': results,
+            'message': f'已提交 {valid_count} 个剪辑任务' if valid_count else '没有可提交的任务'
+        })
+
+    @app.route('/api/clip/tasks', methods=['GET'])
+    def clip_get_tasks():
+        """查询剪辑任务列表"""
+        tasks = clip_manager.get_all_tasks()
+        return jsonify({'success': True, 'tasks': [t.to_dict() for t in tasks]})
+
+    @app.route('/api/clip/tasks/<int:task_id>/cancel', methods=['POST'])
+    def clip_cancel_task(task_id):
+        """取消剪辑任务"""
+        ok = clip_manager.cancel_task(task_id)
+        if not ok:
+            return jsonify({'success': False, 'error': '任务不存在或已结束，无法取消'}), 400
+        return jsonify({'success': True, 'message': f'任务 {task_id} 已取消'})
+
+    @app.route('/api/clip/tasks/clear-completed', methods=['POST'])
+    def clip_clear_completed():
+        """清除已完成的剪辑任务记录"""
+        removed = clip_manager.clear_completed()
+        return jsonify({'success': True, 'removed': removed})
+
+    @app.route('/api/tools/status', methods=['GET'])
+    def tools_status():
+        """ffmpeg/ffprobe 状态。默认只读内存缓存；?refresh=1 时执行一次真实探测"""
+        # 手动重新检测 / 页面首次加载使用 refresh=1；3 秒轮询走普通请求，不起子进程
+        state = tools_manager.detect() if request.args.get('refresh') == '1' else tools_manager.snapshot()
+        return jsonify({'success': True, **state})
+
+    @app.route('/api/tools/install', methods=['POST'])
+    def tools_install():
+        """发起 ffmpeg/ffprobe 运行时安装（单飞：重复点击返回当前进度）
+
+        可选 body.mirror：用户在界面选择的镜像前缀，非空时作为唯一下载源。
+        """
+        data = request.get_json(silent=True) or {}
+        mirror = str(data.get('mirror') or '').strip()
+        state = tools_manager.install(mirror=mirror)
+        if state['status'] == 'error' and not tools_manager.can_install:
+            return jsonify({'success': False, 'error': state['error'], **state}), 400
+        return jsonify({'success': True, **state})
+
+    @app.route('/api/tools/cancel', methods=['POST'])
+    def tools_cancel():
+        """取消正在进行的 ffmpeg 下载"""
+        state = tools_manager.cancel()
+        if state['status'] not in ('downloading', 'cancelling', 'cancelled'):
+            return jsonify({'success': False, 'error': '当前没有正在进行的下载', **state}), 400
+        return jsonify({'success': True, **state})
 
     return app
 
