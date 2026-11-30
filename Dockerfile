@@ -45,6 +45,10 @@ EXPOSE 5000
 # 设置环境变量
 ENV PYTHONUNBUFFERED=1
 ENV FLASK_APP=web_app.py
+# N_m3u8DL-RE 是 .NET 程序，slim 镜像未安装 ICU 库时会在启动时崩溃：
+# "Process terminated. Couldn't find a valid ICU package installed on the system."
+# 启用 invariant 全球化模式即可在无 ICU 的环境下运行（下载器不依赖区域格式化）。
+ENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=true
 
 # 默认只监听本机；对外提供服务时通过 XLVIDEO_HOST=0.0.0.0 覆盖
 ENV XLVIDEO_HOST=0.0.0.0
