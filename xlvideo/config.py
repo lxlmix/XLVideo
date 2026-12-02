@@ -81,6 +81,12 @@ class ConfigManager:
             'referer': ''
         }
 
+        # yt-dlp 更新配置：auto_check 控制每日后台检查，last_check 记录上次检查时间
+        default_config['ytdlp'] = {
+            'auto_check': 'true',
+            'last_check': ''
+        }
+
         # 写入配置文件
         with open(config_path, 'w', encoding='utf-8') as f:
             default_config.write(f)
@@ -223,6 +229,21 @@ class ConfigManager:
     def set_referer(self, value: str):
         """设置自定义 Referer"""
         self.set('request', 'referer', (value or '').strip())
+
+    def get_ytdlp_auto_check(self) -> bool:
+        """是否允许每日后台检查 yt-dlp 新版本（只提示，不自动安装）"""
+        value = self.get('ytdlp', 'auto_check', 'true')
+        return str(value).lower() in ('true', '1', 'yes', 'on')
+
+    def set_ytdlp_auto_check(self, enabled: bool):
+        self.set('ytdlp', 'auto_check', str(bool(enabled)).lower())
+
+    def get_ytdlp_last_check(self) -> str:
+        """上次检查更新时间（ISO 8601，UTC）"""
+        return self.get('ytdlp', 'last_check', '') or ''
+
+    def set_ytdlp_last_check(self, value: str):
+        self.set('ytdlp', 'last_check', (value or '').strip())
 
     def get_allowed_directories(self):
         """

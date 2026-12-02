@@ -517,6 +517,25 @@ input[type="checkbox"] { accent-color: var(--color-accent-deep); width: 16px; he
                     </div>
                 </div>
 
+                <div class="field-grid" style="margin-top: 12px;">
+                    <div class="input-group">
+                        <label for="taskSkipStart">跳过开头（秒，可选）</label>
+                        <input type="number" id="taskSkipStart" min="0" step="0.1" placeholder="0">
+                    </div>
+                    <div class="input-group">
+                        <label for="taskSkipEnd">跳过结尾（秒，可选）</label>
+                        <input type="number" id="taskSkipEnd" min="0" step="0.1" placeholder="0">
+                    </div>
+                    <div class="input-group">
+                        <label>精确切点（可选）</label>
+                        <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; min-height: 44px;">
+                            <input type="checkbox" id="taskExactCut" style="width: auto; margin: 0;">
+                            <span>强制关键帧，切点精确但更慢</span>
+                        </label>
+                    </div>
+                </div>
+                <small class="field-hint">跳过的片段在下载时不传输；m3u8 按分片边界切割，误差不超过一个分片。直播流不支持分段下载。</small>
+
                 <div class="entry-actions">
                     <button type="button" class="btn btn-action" onclick="addTask()">添加任务</button>
                     <button type="button" class="btn btn-quiet" onclick="clearCompletedTasks()">清空已完成</button>
@@ -560,6 +579,24 @@ input[type="checkbox"] { accent-color: var(--color-accent-deep); width: 16px; he
                     超出下载并发数的任务会排队显示「等待中」。
                 </small>
             </div>
+            <div class="field-grid" style="margin-top: 12px;">
+                <div class="input-group">
+                    <label for="batchSkipStart">跳过开头（秒，可选）</label>
+                    <input type="number" id="batchSkipStart" min="0" step="0.1" placeholder="0">
+                </div>
+                <div class="input-group">
+                    <label for="batchSkipEnd">跳过结尾（秒，可选）</label>
+                    <input type="number" id="batchSkipEnd" min="0" step="0.1" placeholder="0">
+                </div>
+                <div class="input-group">
+                    <label>精确切点（可选）</label>
+                    <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; min-height: 44px;">
+                        <input type="checkbox" id="batchExactCut" style="width: auto; margin: 0;">
+                        <span>强制关键帧，切点精确但更慢</span>
+                    </label>
+                </div>
+            </div>
+            <small class="field-hint">以上跳过参数对本批次全部任务生效。</small>
             </div>
 
             <div class="batch-actions">
@@ -882,6 +919,42 @@ input[type="checkbox"] { accent-color: var(--color-accent-deep); width: 16px; he
             </div>
 
             <div class="settings-section">
+                <h3>下载器（yt-dlp）</h3>
+                <div class="form-row">
+                    <label>当前版本</label>
+                    <div>
+                        <span id="ytdlpCurrentVersion">未检测</span>
+                        <span id="ytdlpLatestVersion" class="field-hint" style="display: inline; margin-left: 8px;"></span>
+                    </div>
+                </div>
+                <div class="form-row">
+                    <label>状态</label>
+                    <div>
+                        <span id="ytdlpMessage">正在读取…</span>
+                        <div class="progress-bar" id="ytdlpProgressWrap" style="display: none; margin-top: 8px;">
+                            <div class="progress-fill" id="ytdlpProgressFill" style="width: 0%;"></div>
+                        </div>
+                    </div>
+                </div>
+                <div class="form-row">
+                    <label>自动检查</label>
+                    <label style="display: flex; align-items: center; gap: 10px; cursor: pointer;">
+                        <input type="checkbox" id="ytdlpAutoCheck" style="width: auto; margin: 0;">
+                        <span>每天最多检查一次新版本（只提示，不自动安装）</span>
+                    </label>
+                </div>
+                <div class="button-group" style="justify-content: flex-start;">
+                    <button class="btn btn-secondary" id="ytdlpCheckBtn" onclick="ytdlpCheck()">检查更新</button>
+                    <button class="btn btn-primary" id="ytdlpUpdateBtn" onclick="ytdlpUpdate()">立即更新</button>
+                    <button class="btn btn-secondary" id="ytdlpRollbackBtn" onclick="ytdlpRollback()">回滚</button>
+                </div>
+                <small class="field-hint">
+                    更新会把独立 yt-dlp 下载到工具目录（Docker 为 /app/tools，本地为项目 tools/），只影响之后新建的任务；
+                    正在下载的任务继续使用旧版本。更新前保留上一版，可随时回滚。
+                </small>
+            </div>
+
+            <div class="settings-section">
                 <h3>Cookies 设置（可选）</h3>
                 <div class="form-row">
                     <label>Cookies 文件</label>
@@ -987,6 +1060,26 @@ input[type="checkbox"] { accent-color: var(--color-accent-deep); width: 16px; he
             return '服务端返回了非 JSON 内容（HTTP ' + r.status + '），请检查服务是否已加载最新代码';
         }
 
+        // 读取分段下载参数（prefix 为 task 或 batch）
+        function readSkipParams(prefix) {
+            const out = { skip_start: 0, skip_end: 0, exact_cut: false, error: '' };
+            [['skip_start', prefix + 'SkipStart'], ['skip_end', prefix + 'SkipEnd']].forEach(([key, id]) => {
+                const el = document.getElementById(id);
+                if (!el) return;
+                const raw = (el.value || '').trim();
+                if (!raw) return;
+                const value = Number(raw);
+                if (!Number.isFinite(value) || value < 0) {
+                    out.error = (key === 'skip_start' ? '跳过开头' : '跳过结尾') + ' 必须是非负数字';
+                    return;
+                }
+                out[key] = value;
+            });
+            const exact = document.getElementById(prefix + 'ExactCut');
+            out.exact_cut = !!(exact && exact.checked);
+            return out;
+        }
+
         // 添加任务
         async function addTask() {
             const url = document.getElementById('videoUrl').value.trim();
@@ -994,6 +1087,11 @@ input[type="checkbox"] { accent-color: var(--color-accent-deep); width: 16px; he
 
             if (!url) {
                 alert('请输入视频链接！');
+                return;
+            }
+            const skip = readSkipParams('task');
+            if (skip.error) {
+                alert(skip.error);
                 return;
             }
 
@@ -1004,7 +1102,10 @@ input[type="checkbox"] { accent-color: var(--color-accent-deep); width: 16px; he
                     url: url,
                     custom_name: customName,
                     user_agent: s.user_agent || '',
-                    referer: s.referer || ''
+                    referer: s.referer || '',
+                    skip_start: skip.skip_start,
+                    skip_end: skip.skip_end,
+                    exact_cut: skip.exact_cut
                 };
                 const response = await fetch('/api/tasks', {
                     method: 'POST',
@@ -1020,6 +1121,12 @@ input[type="checkbox"] { accent-color: var(--color-accent-deep); width: 16px; he
                     alert(`任务 ${r.data.task.task_id} 已添加！`);
                     document.getElementById('videoUrl').value = '';
                     document.getElementById('videoName').value = '';
+                    ['taskSkipStart', 'taskSkipEnd'].forEach(id => {
+                        const el = document.getElementById(id);
+                        if (el) el.value = '';
+                    });
+                    const exact = document.getElementById('taskExactCut');
+                    if (exact) exact.checked = false;
                     loadTasks();
                 } else {
                     alert('添加任务失败: ' + explainApiFailure(r));
@@ -1142,6 +1249,14 @@ input[type="checkbox"] { accent-color: var(--color-accent-deep); width: 16px; he
         }
 
         // 渲染任务列表
+        function taskSkipTitle(task) {
+            const parts = [];
+            if (task.skip_start > 0) parts.push('跳过开头 ' + task.skip_start + ' 秒');
+            if (task.skip_end > 0) parts.push('跳过结尾 ' + task.skip_end + ' 秒');
+            if (task.exact_cut && parts.length) parts.push('精确切点');
+            return parts.join(' · ');
+        }
+
         function renderTasks(tasks) {
             taskCache = tasks || [];
 
@@ -1179,6 +1294,8 @@ input[type="checkbox"] { accent-color: var(--color-accent-deep); width: 16px; he
                 const nameCell = document.createElement('td');
                 nameCell.setAttribute('data-label', '名称');
                 nameCell.textContent = task.video_name || task.custom_name || '-';
+                const skipTitle = taskSkipTitle(task);
+                if (skipTitle) nameCell.title = skipTitle;
                 row.appendChild(nameCell);
 
                 // 链接
@@ -1513,6 +1630,7 @@ input[type="checkbox"] { accent-color: var(--color-accent-deep); width: 16px; he
                     document.getElementById('convertToMp4').checked = s.convert_to_mp4 || false;
                     document.getElementById('userAgent').value = s.user_agent || '';
                     document.getElementById('referer').value = s.referer || '';
+                    document.getElementById('ytdlpAutoCheck').checked = !!s.ytdlp_auto_check;
                     // 缓存全局设置，添加任务时使用
                     window.xlSettings = s;
                 }
@@ -1535,7 +1653,8 @@ input[type="checkbox"] { accent-color: var(--color-accent-deep); width: 16px; he
                         cookies_file: document.getElementById('cookiesFile').value,
                         convert_to_mp4: document.getElementById('convertToMp4').checked,
                         user_agent: document.getElementById('userAgent').value.trim(),
-                        referer: document.getElementById('referer').value.trim()
+                        referer: document.getElementById('referer').value.trim(),
+                        ytdlp_auto_check: document.getElementById('ytdlpAutoCheck').checked
                     })
                 });
 
@@ -1797,6 +1916,11 @@ input[type="checkbox"] { accent-color: var(--color-accent-deep); width: 16px; he
                           parsed.submitItems.length + ' 条，请分批提交', 'error');
                 return;
             }
+            const skip = readSkipParams('batch');
+            if (skip.error) {
+                showToast(skip.error, 'error');
+                return;
+            }
 
             const btn = document.getElementById('bdSubmitBtn');
             btn.disabled = true;
@@ -1809,7 +1933,10 @@ input[type="checkbox"] { accent-color: var(--color-accent-deep); width: 16px; he
                     body: JSON.stringify({
                         items: parsed.submitItems,
                         user_agent: s.user_agent || '',
-                        referer: s.referer || ''
+                        referer: s.referer || '',
+                        skip_start: skip.skip_start,
+                        skip_end: skip.skip_end,
+                        exact_cut: skip.exact_cut
                     })
                 });
                 const r = await readJsonResponse(resp);
@@ -3173,11 +3300,135 @@ input[type="checkbox"] { accent-color: var(--color-accent-deep); width: 16px; he
             }
         }
 
+        // ========== yt-dlp 下载器更新 ==========
+        // 只在检查/下载/安装/回滚期间轮询，空闲时不产生额外请求。
+        let ytdlpPollTimer = null;
+        let ytdlpNotified = false;
+        const YTDLP_BUSY_STATES = ['checking', 'downloading', 'installing', 'rolling_back'];
+
+        function ytdlpBusy(status) {
+            return YTDLP_BUSY_STATES.indexOf(status) !== -1;
+        }
+
+        function renderYtdlpStatus(state) {
+            if (!state) return;
+            const busy = ytdlpBusy(state.status);
+            const current = document.getElementById('ytdlpCurrentVersion');
+            const latest = document.getElementById('ytdlpLatestVersion');
+            const message = document.getElementById('ytdlpMessage');
+            const wrap = document.getElementById('ytdlpProgressWrap');
+            const fill = document.getElementById('ytdlpProgressFill');
+            const checkBtn = document.getElementById('ytdlpCheckBtn');
+            const updateBtn = document.getElementById('ytdlpUpdateBtn');
+            const rollbackBtn = document.getElementById('ytdlpRollbackBtn');
+
+            current.textContent = state.current_version || '未检测到';
+            current.title = state.path || '';
+            latest.textContent = state.latest_version ? ('最新 ' + state.latest_version) : '';
+            message.textContent = state.message || '';
+            message.className = state.status === 'error' ? 'cell-error' : '';
+
+            const showBar = ['downloading', 'installing', 'rolling_back'].indexOf(state.status) !== -1;
+            wrap.style.display = showBar ? 'block' : 'none';
+            fill.style.width = (state.progress || 0) + '%';
+            fill.textContent = Math.round(state.progress || 0) + '%';
+
+            checkBtn.disabled = busy;
+            updateBtn.disabled = busy || !state.update_available || !state.can_update;
+            rollbackBtn.disabled = busy || !state.can_rollback;
+
+            // 每次打开页面只提示一次，避免轮询重复弹
+            if (state.update_available && !ytdlpNotified) {
+                ytdlpNotified = true;
+                showToast('yt-dlp 有新版本 ' + state.latest_version + '，可在设置页更新', 'success');
+            }
+
+            if (busy) {
+                scheduleYtdlpPoll();
+            } else {
+                clearYtdlpPoll();
+            }
+        }
+
+        function scheduleYtdlpPoll() {
+            if (ytdlpPollTimer) return;
+            ytdlpPollTimer = setTimeout(async () => {
+                ytdlpPollTimer = null;
+                await loadYtdlpStatus();
+            }, 1500);
+        }
+
+        function clearYtdlpPoll() {
+            if (ytdlpPollTimer) {
+                clearTimeout(ytdlpPollTimer);
+                ytdlpPollTimer = null;
+            }
+        }
+
+        async function loadYtdlpStatus(forceCheck) {
+            try {
+                const resp = await fetch('/api/ytdlp/status' + (forceCheck ? '?check=1' : ''));
+                const r = await readJsonResponse(resp);
+                if (r.data && r.data.success) {
+                    renderYtdlpStatus(r.data);
+                } else {
+                    document.getElementById('ytdlpMessage').textContent = '读取状态失败：' + explainApiFailure(r);
+                }
+            } catch (e) {
+                document.getElementById('ytdlpMessage').textContent = '读取状态失败：' + e.message;
+            }
+        }
+
+        async function ytdlpCheck() {
+            try {
+                const resp = await fetch('/api/ytdlp/check', { method: 'POST' });
+                const r = await readJsonResponse(resp);
+                if (r.data && r.data.success) {
+                    renderYtdlpStatus(r.data);
+                } else {
+                    showToast('检查更新失败：' + explainApiFailure(r), 'error');
+                }
+            } catch (e) {
+                showToast('检查更新失败：' + e.message, 'error');
+            }
+        }
+
+        async function ytdlpUpdate() {
+            try {
+                const resp = await fetch('/api/ytdlp/update', { method: 'POST' });
+                const r = await readJsonResponse(resp);
+                if (r.data && r.data.success) {
+                    renderYtdlpStatus(r.data);
+                    showToast('已开始更新 yt-dlp，只影响新任务', 'success');
+                } else {
+                    showToast('更新失败：' + explainApiFailure(r), 'error');
+                }
+            } catch (e) {
+                showToast('更新请求失败：' + e.message, 'error');
+            }
+        }
+
+        async function ytdlpRollback() {
+            if (!confirm('确定回滚到上一个 yt-dlp 版本吗？')) return;
+            try {
+                const resp = await fetch('/api/ytdlp/rollback', { method: 'POST' });
+                const r = await readJsonResponse(resp);
+                if (r.data && r.data.success) {
+                    renderYtdlpStatus(r.data);
+                } else {
+                    showToast('回滚失败：' + explainApiFailure(r), 'error');
+                }
+            } catch (e) {
+                showToast('回滚请求失败：' + e.message, 'error');
+            }
+        }
+
         // 页面加载时初始化
         window.onload = function() {
             loadTasks();
             loadSettings();
             toolsRedetect();
+            loadYtdlpStatus();
 
             // 每 3 秒刷新一次任务列表（批量下载页与视频剪辑页共用这一次轮询）
             setInterval(loadTasks, TASK_POLL_INTERVAL_MS);

@@ -1,3 +1,4 @@
+import math
 import os
 import re
 import shutil
@@ -5,10 +6,12 @@ import subprocess
 import threading
 from enum import Enum
 from typing import Optional, Callable
+from urllib.parse import urljoin
 
 from xlvideo.config import ConfigManager
 from xlvideo.logger import LogManager
 from xlvideo.tools_manager import build_child_env, resolve_tool
+from xlvideo.ytdlp_manager import resolve_ytdlp
 
 
 def sanitize_filename(name: str, max_bytes: int = 200) -> str:
@@ -48,6 +51,159 @@ def build_temp_output_path(final_path: str) -> str:
     return final_path + '.tmp'
 
 
+def parse_skip_seconds(value) -> float:
+    """把跳过秒数统一为有限非负浮点数；非法输入按 0 处理。"""
+    if value is None or value == '':
+        return 0.0
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(seconds) or seconds < 0:
+        return 0.0
+    return seconds
+
+
+def build_ytdlp_section(skip_start, skip_end, duration: Optional[float] = None) -> Optional[str]:
+    """构造 yt-dlp ``--download-sections`` 的时间区间值。
+
+    格式为 ``*起点-终点``。终点优先用绝对秒数（需提供 duration）；
+    仅在未知时长时才退回负数（从末尾倒数），但直链场景 yt-dlp 拿不到时长，
+    负数会被 ffmpeg 当成 ``-t`` 的负值而报错，因此调用方应尽量先探测 duration。
+
+    例：总长 600、跳过前 30 秒后 15 秒 → ``*30-585``；只跳过后 15 秒 → ``*0-585``。
+    两者都为 0 时返回 None，表示不加该参数（普通完整下载）。
+    """
+    start = parse_skip_seconds(skip_start)
+    end = parse_skip_seconds(skip_end)
+    if start <= 0 and end <= 0:
+        return None
+    start_text = f'{start:.3f}'.rstrip('0').rstrip('.') or '0'
+    if end <= 0:
+        end_text = 'inf'
+    elif duration is not None and math.isfinite(duration) and duration > 0:
+        stop = duration - end
+        stop = max(stop, 0.0)
+        end_text = f'{stop:.3f}'.rstrip('0').rstrip('.') or '0'
+    else:
+        end_text = f'-{end:.3f}'.rstrip('0').rstrip('.')
+    return f'*{start_text}-{end_text}'
+
+
+def probe_video_duration(url: str, headers: dict, logger=None) -> Optional[float]:
+    """用 ffprobe 探测远端媒体时长（秒），失败返回 None。
+
+    yt-dlp 对直链（generic）不提供 duration，负数结尾区间会让 ffmpeg 报
+    ``-t value must be non-negative``；先探测时长换成绝对终点可规避。
+    中转站点可能需要 Referer / User-Agent，一并传给 ffprobe。
+    """
+    ffprobe = resolve_tool('ffprobe')
+    if not ffprobe:
+        return None
+    cmd = [ffprobe, '-v', 'error', '-show_entries', 'format=duration',
+           '-of', 'default=noprint_wrappers=1:nokey=1']
+    header_lines = []
+    for key, value in (headers or {}).items():
+        if value and key.lower() in ('referer', 'user-agent', 'origin', 'cookie'):
+            header_lines.append(f'{key}: {value}')
+    if header_lines:
+        cmd.extend(['-headers', '\r\n'.join(header_lines) + '\r\n'])
+    cmd.append(url)
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=25,
+            encoding='utf-8', errors='ignore', env=build_child_env()
+        )
+        if result.returncode == 0:
+            value = float(result.stdout.strip().splitlines()[0])
+            if math.isfinite(value) and value > 0:
+                return value
+    except (subprocess.TimeoutExpired, ValueError, IndexError, OSError) as exc:
+        if logger:
+            logger.debug(f'ffprobe 探测时长失败: {exc}')
+    return None
+
+
+def format_hms(seconds: float, round_up: bool = False) -> str:
+    """秒数转 HH:MM:SS；起点向上取整、终点向下取整，保证跳过量不缩水。"""
+    value = max(0.0, seconds)
+    total = math.ceil(value) if round_up else math.floor(value)
+    hours, remain = divmod(total, 3600)
+    minutes, secs = divmod(remain, 60)
+    return f'{hours:02d}:{minutes:02d}:{secs:02d}'
+
+
+def build_custom_range(skip_start, skip_end, duration: float):
+    """构造 N_m3u8DL-RE ``--custom-range`` 值。
+
+    返回 ``(range_value, error)``；无跳过需求时 range_value 为 None。
+    按分片起始时间筛选，边界误差不超过一个分片；起点向上取整、终点向下取整。
+    """
+    start = parse_skip_seconds(skip_start)
+    end = parse_skip_seconds(skip_end)
+    if start <= 0 and end <= 0:
+        return None, ''
+    stop = duration - end
+    if stop <= start:
+        return None, (
+            f'跳过参数无效：可下载区间为空（清单时长 {duration:.1f} 秒，'
+            f'跳过开头 {start:.1f} 秒、结尾 {end:.1f} 秒）'
+        )
+    start_text = format_hms(start, round_up=True)
+    stop_text = format_hms(stop)
+    if start_text >= stop_text:
+        return None, (
+            f'跳过参数无效：按分片边界计算后可下载区间为空（清单时长 {duration:.1f} 秒，'
+            f'跳过开头 {start:.1f} 秒、结尾 {end:.1f} 秒）'
+        )
+    return f'{start_text}-{stop_text}', ''
+
+
+def fetch_m3u8_duration(url: str, headers: dict, logger) -> float:
+    """读取 m3u8（必要时跟随 master playlist 的首个子流）累计 EXTINF 时长。
+
+    只对点播清单有意义；直播清单没有 ENDLIST，时长会随刷新变化，拒绝计算。
+    """
+    import requests
+
+    request_headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) XLVideo/1.0',
+    }
+    for key, value in (headers or {}).items():
+        if value and key.lower() in ('referer', 'user-agent', 'origin', 'cookie'):
+            request_headers[key] = value
+
+    current = url
+    for _ in range(3):
+        response = requests.get(current, headers=request_headers, timeout=20)
+        response.raise_for_status()
+        text = response.text
+        if '#EXT-X-STREAM-INF' in text:
+            lines = [line.strip() for line in text.splitlines() if line.strip()]
+            variant = None
+            for index, line in enumerate(lines):
+                if line.startswith('#EXT-X-STREAM-INF'):
+                    for next_line in lines[index + 1:]:
+                        if next_line and not next_line.startswith('#'):
+                            variant = next_line
+                            break
+                    break
+            if not variant:
+                raise RuntimeError('无法从 m3u8 主清单解析子流地址')
+            current = urljoin(current, variant)
+            continue
+
+        if '#EXT-X-ENDLIST' not in text:
+            raise RuntimeError('直播流不支持分段下载（清单无 ENDLIST，时长不固定）')
+        matches = re.findall(r'^#EXTINF:\s*([0-9]*\.?[0-9]+)', text, re.MULTILINE)
+        if not matches:
+            raise RuntimeError('无法从 m3u8 清单解析分片时长，无法确定跳过结尾的位置')
+        duration = sum(float(value) for value in matches)
+        logger.debug(f'm3u8 清单时长: {duration:.1f} 秒 ({current})')
+        return duration
+    raise RuntimeError('m3u8 主清单层级过深，无法解析时长')
+
+
 class DownloadStatus(Enum):
     """下载状态枚举"""
     PENDING = "等待中"
@@ -69,20 +225,27 @@ class DownloadType(Enum):
 class DownloadTask:
     """下载任务类"""
     
-    def __init__(self, task_id: int, url: str, custom_name: str = "", headers: Optional[dict] = None):
+    def __init__(self, task_id: int, url: str, custom_name: str = "", headers: Optional[dict] = None,
+                 skip_start=0, skip_end=0, exact_cut: bool = False):
         """
         初始化下载任务
-        
+
         Args:
             task_id: 任务 ID
             url: 视频链接
             custom_name: 自定义视频名称
             headers: 附加请求头（如 Referer、User-Agent），webhook 推送场景使用
+            skip_start: 跳过开头秒数（传输层不下载）
+            skip_end: 跳过结尾秒数（传输层不下载）
+            exact_cut: yt-dlp 是否在切点强制关键帧（重编码，更精确）
         """
         self.task_id = task_id
         self.url = url
         self.custom_name = custom_name
         self.headers = headers or {}
+        self.skip_start = parse_skip_seconds(skip_start)
+        self.skip_end = parse_skip_seconds(skip_end)
+        self.exact_cut = bool(exact_cut)
         self.status = DownloadStatus.PENDING
         self.progress = 0.0  # 进度百分比 (0-100)
         self.download_type: Optional[DownloadType] = None
@@ -133,6 +296,9 @@ class DownloadTask:
             'status': self.status.value,
             'progress': round(self.progress, 2),
             'download_type': self.download_type.value if self.download_type else None,
+            'skip_start': self.skip_start,
+            'skip_end': self.skip_end,
+            'exact_cut': self.exact_cut,
             'error_message': self.error_message
         }
 
@@ -218,9 +384,49 @@ class DownloadEngine:
         cookies_file = self.config.get_cookies_file()
         # 统一解析：运行时工具目录 → config.ini → PATH（含下载前按需安装的新路径）
         ffmpeg_path = resolve_tool('ffmpeg', self.config)
-        
-        # 构建 yt-dlp 命令
-        cmd = ['yt-dlp']
+
+        # 分段下载：yt-dlp 的 --download-sections 必须借助 ffmpeg 定位并截取片段，
+        # 缺 ffmpeg 时直接失败，避免静默退化成完整下载。
+        skip_start = parse_skip_seconds(task.skip_start)
+        skip_end = parse_skip_seconds(task.skip_end)
+        section = None
+        if skip_start > 0 or skip_end > 0:
+            ffmpeg_explicit = bool(ffmpeg_path) and (os.sep in ffmpeg_path or '/' in ffmpeg_path)
+            ffprobe_path = resolve_tool('ffprobe')
+            if not ffmpeg_explicit and shutil.which('ffmpeg', path=build_child_env().get('PATH', '')) is None:
+                message = '分段下载依赖 FFmpeg，请先在主页状态条下载 FFmpeg 或配置其路径，完成后再重试'
+                task.error_message = message
+                task.update_status(DownloadStatus.FAILED)
+                self.logger.error(f"任务 {task.task_id}: {message}")
+                return
+
+            # 跳结尾必须知道总时长：yt-dlp 对直链不提供 duration，负数结尾会让
+            # ffmpeg 收到 -t 负值而失败。先用 ffprobe 探测，拿不到就明确失败。
+            duration = None
+            if skip_end > 0:
+                duration = probe_video_duration(task.url, task.headers, self.logger)
+                if duration is None:
+                    message = '无法确定视频时长，跳过后 N 秒需要站点提供时长信息（直链请确认 ffprobe 可访问该地址）'
+                    task.error_message = message
+                    task.update_status(DownloadStatus.FAILED)
+                    self.logger.error(f"任务 {task.task_id}: {message}")
+                    return
+                if duration - skip_end <= skip_start:
+                    message = (
+                        f'跳过参数无效：可下载区间为空（时长 {duration:.1f} 秒，'
+                        f'跳过开头 {skip_start:.1f} 秒、结尾 {skip_end:.1f} 秒）'
+                    )
+                    task.error_message = message
+                    task.update_status(DownloadStatus.FAILED)
+                    self.logger.error(f"任务 {task.task_id}: {message}")
+                    return
+
+            section = build_ytdlp_section(skip_start, skip_end, duration)
+            if section:
+                self.logger.info(f"任务 {task.task_id} 分段下载区间: {section}（时长 {duration or '未知'}）")
+
+        # 构建 yt-dlp 命令：工具目录里的独立二进制优先，其次配置路径 / 系统 PATH
+        cmd = [resolve_ytdlp(self.config)]
         
         # 设置输出目录和文件名模板（自定义名称先净化，防止路径穿越/模板注入）
         if task.custom_name:
@@ -235,7 +441,14 @@ class DownloadEngine:
             '--no-playlist',  # 不下载播放列表
             '--newline',  # 每行输出
         ])
-        
+
+        if section:
+            cmd.extend(['--download-sections', section])
+            if task.exact_cut:
+                # 精确切点：强制在切口重编码（慢），默认关键点对齐以保留速度优势
+                cmd.append('--force-keyframes-at-cuts')
+                self.logger.info(f"任务 {task.task_id} 启用精确切点（--force-keyframes-at-cuts）")
+
         # 添加 cookies（如果配置了）
         if cookies_file and os.path.exists(cookies_file):
             cmd.extend(['--cookies', cookies_file])
@@ -341,7 +554,29 @@ class DownloadEngine:
             task.update_status(DownloadStatus.FAILED)
             self.logger.error(f"任务 {task.task_id}: {message}")
             return
-        
+
+        # 分段下载：N_m3u8DL-RE 的 --custom-range 需要明确的起止点，先读清单时长。
+        # 直播清单（无 ENDLIST）和解析失败的情况直接失败，不静默下载完整视频。
+        custom_range = None
+        if task.skip_start > 0 or task.skip_end > 0:
+            try:
+                probe_headers = dict(task.headers or {})
+                if not probe_headers.get('User-Agent') and self.config.get_user_agent():
+                    probe_headers['User-Agent'] = self.config.get_user_agent()
+                if not probe_headers.get('Referer') and self.config.get_referer():
+                    probe_headers['Referer'] = self.config.get_referer()
+                duration = fetch_m3u8_duration(task.url, probe_headers, self.logger)
+                custom_range, error = build_custom_range(task.skip_start, task.skip_end, duration)
+                if error:
+                    raise RuntimeError(error)
+            except Exception as exc:
+                message = f'分段下载参数无法应用: {exc}'
+                task.error_message = message
+                task.update_status(DownloadStatus.FAILED)
+                self.logger.error(f"任务 {task.task_id}: {message}")
+                return
+            self.logger.info(f"任务 {task.task_id} 分段下载范围: {custom_range}")
+
         # 使用自定义名称（先净化），如果没有则使用默认名称
         video_name = sanitize_filename(task.custom_name) if task.custom_name else f"video_{task.task_id}"
         
@@ -358,7 +593,10 @@ class DownloadEngine:
             '--auto-select',  # 自动选择最佳质量
             '--binary-merge',  # 二进制合并
         ])
-        
+
+        if custom_range:
+            cmd.extend(['--custom-range', custom_range])
+
         # 显式指定 ffmpeg：避免 N_m3u8DL-RE 仅从 PATH 查找时找不到 /app/tools 下的二进制
         if ffmpeg_is_explicit:
             cmd.extend(['--ffmpeg-binary-path', ffmpeg_path])

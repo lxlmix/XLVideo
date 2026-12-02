@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import re
 import shutil
@@ -12,6 +13,7 @@ from xlvideo.logger import LogManager
 from xlvideo.task_manager import TaskManager
 from xlvideo.clip import ClipTaskManager, ClipTask, ClipMode, ClipStatus, ClipProcessor
 from xlvideo.tools_manager import ToolsManager
+from xlvideo.ytdlp_manager import YtDlpManager
 
 
 def create_app():
@@ -25,8 +27,11 @@ def create_app():
     task_manager = TaskManager()
     clip_manager = ClipTaskManager()
     tools_manager = ToolsManager()
+    ytdlp_manager = YtDlpManager()
     # 启动时静默检测一次外部工具，前端轮询只读缓存；不阻塞启动流程
     tools_manager.detect()
+    # 每天最多检查一次 yt-dlp 新版本，只记录结果，不自动安装
+    ytdlp_manager.maybe_check_async()
     
     logger.info("Web 端应用启动")
 
@@ -55,6 +60,27 @@ def create_app():
         elif config.get_referer():
             headers['Referer'] = config.get_referer()
         return headers
+
+    def _parse_skip_params(data: dict):
+        """解析分段下载参数，返回 (skip_start, skip_end, exact_cut, error)。
+
+        非法值返回明确错误，由调用方以 400 拒绝；不静默改成 0 以免用户以为裁剪已生效。
+        """
+        def read(name):
+            raw = data.get(name, 0)
+            if raw is None or raw == '':
+                return 0.0, ''
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                return 0.0, f'{name} 必须是非负数字（秒）'
+            if not math.isfinite(value) or value < 0:
+                return 0.0, f'{name} 必须是非负数字（秒）'
+            return value, ''
+
+        start, start_error = read('skip_start')
+        end, end_error = read('skip_end')
+        return start, end, bool(data.get('exact_cut')), start_error or end_error
 
     def save_to_txt(record: dict):
         """保存接收到的数据到 txt 文件"""
@@ -183,10 +209,19 @@ def create_app():
 
         # 构造下载请求头（可选）：任务级覆盖 > 全局设置 > 不附加
         headers = _build_task_headers(data)
+        skip_start, skip_end, exact_cut, skip_error = _parse_skip_params(data)
+        if skip_error:
+            return jsonify({'success': False, 'error': skip_error}), 400
 
         try:
-            task = task_manager.add_task(url, custom_name, headers=headers)
-            logger.info(f"Web 端添加任务: {task.task_id}, headers={list(headers.keys())}")
+            task = task_manager.add_task(
+                url, custom_name, headers=headers,
+                skip_start=skip_start, skip_end=skip_end, exact_cut=exact_cut,
+            )
+            logger.info(
+                f"Web 端添加任务: {task.task_id}, headers={list(headers.keys())}, "
+                f"skip={skip_start}/{skip_end}, exact_cut={exact_cut}"
+            )
 
             return jsonify({
                 'success': True,
@@ -207,6 +242,7 @@ def create_app():
         Body:
             items: [{name, url, line?}]   1 ~ MAX_BATCH_ITEMS 条
             user_agent?, referer?         批次级，留空回退全局设置
+            skip_start?, skip_end?, exact_cut?   批次级分段下载参数，适用于全部条目
 
         说明：客户端应已过滤「缺少名称 / 非 http(s)」的行，服务端仍逐条复验，
               并对批次内重复链接自动跳过。部分条目失败时仍返回 200，明细见 results。
@@ -227,6 +263,9 @@ def create_app():
             }), 400
 
         headers = _build_task_headers(data)
+        skip_start, skip_end, exact_cut, skip_error = _parse_skip_params(data)
+        if skip_error:
+            return jsonify({'success': False, 'error': skip_error}), 400
 
         results = []
         seen_urls = {}
@@ -269,7 +308,10 @@ def create_app():
 
             seen_urls[url] = idx + 1
             try:
-                task = task_manager.add_task(url, name, headers=headers)
+                task = task_manager.add_task(
+                    url, name, headers=headers,
+                    skip_start=skip_start, skip_end=skip_end, exact_cut=exact_cut,
+                )
                 added += 1
                 results.append({**base, 'status': 'added', 'task_id': task.task_id,
                                 'task': task.to_dict(), 'reason': ''})
@@ -281,7 +323,8 @@ def create_app():
 
         logger.info(
             f"Web 端批量添加任务: 提交 {len(items)}, 成功 {added}, "
-            f"跳过 {skipped}, 失败 {failed}, headers={list(headers.keys())}"
+            f"跳过 {skipped}, 失败 {failed}, headers={list(headers.keys())}, "
+            f"skip={skip_start}/{skip_end}, exact_cut={exact_cut}"
         )
 
         return jsonify({
@@ -384,7 +427,8 @@ def create_app():
             'user_agent': config.get_user_agent(),
             'referer': config.get_referer(),
             'config_dir': config.get_config_dir(),
-            'cookie_files': config.list_cookie_files()
+            'cookie_files': config.list_cookie_files(),
+            'ytdlp_auto_check': config.get_ytdlp_auto_check()
         }
         return jsonify({
             'success': True,
@@ -437,6 +481,11 @@ def create_app():
                 config.set_user_agent(data['user_agent'])
             if 'referer' in data:
                 config.set_referer(data['referer'])
+
+            # 自动检查开关：只影响「是否每天提示新版本」，不会自动安装
+            if 'ytdlp_auto_check' in data:
+                value = data['ytdlp_auto_check']
+                config.set_ytdlp_auto_check(value in (True, 1, '1', 'true', 'True'))
 
             logger.info("Web 端设置已保存")
 
@@ -1072,6 +1121,38 @@ def create_app():
         state = tools_manager.cancel()
         if state['status'] not in ('downloading', 'cancelling', 'cancelled'):
             return jsonify({'success': False, 'error': '当前没有正在进行的下载', **state}), 400
+        return jsonify({'success': True, **state})
+
+    # ==================== yt-dlp 更新 ====================
+
+    @app.route('/api/ytdlp/status', methods=['GET'])
+    def ytdlp_status():
+        """下载器状态。?check=1 强制检查更新，否则按每日一次的节奏自动检查。"""
+        if request.args.get('check') == '1':
+            ytdlp_manager.check_async()
+        else:
+            ytdlp_manager.maybe_check_async()
+        return jsonify({'success': True, **ytdlp_manager.snapshot()})
+
+    @app.route('/api/ytdlp/check', methods=['POST'])
+    def ytdlp_check():
+        """手动检查 yt-dlp 最新版本（后台执行，前端轮询状态）"""
+        return jsonify({'success': True, **ytdlp_manager.check_async()})
+
+    @app.route('/api/ytdlp/update', methods=['POST'])
+    def ytdlp_update():
+        """下载并安装最新版 yt-dlp（后台执行，只影响新任务）"""
+        state = ytdlp_manager.update_async()
+        if state.get('status') == 'error' and not state.get('busy'):
+            return jsonify({'success': False, 'error': state.get('error'), **state}), 400
+        return jsonify({'success': True, **state})
+
+    @app.route('/api/ytdlp/rollback', methods=['POST'])
+    def ytdlp_rollback():
+        """回滚到上一个备份版本"""
+        state = ytdlp_manager.rollback_async()
+        if state.get('status') == 'error' and not state.get('can_rollback'):
+            return jsonify({'success': False, **state}), 400
         return jsonify({'success': True, **state})
 
     return app

@@ -4,7 +4,7 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QProgressBar, QTableWidget,
     QTableWidgetItem, QHeaderView, QMessageBox, QFileDialog,
-    QTabWidget, QTextEdit, QSpinBox, QGroupBox, QFormLayout, QCheckBox
+    QTabWidget, QTextEdit, QSpinBox, QDoubleSpinBox, QGroupBox, QFormLayout, QCheckBox
 )
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
 from PyQt6.QtGui import QFont
@@ -16,6 +16,7 @@ from xlvideo.config import ConfigManager
 from xlvideo.logger import LogManager
 from xlvideo.task_manager import TaskManager
 from xlvideo.engine import DownloadStatus
+from xlvideo.ytdlp_manager import YtDlpManager
 
 class WebhookSignalEmitter(QObject):
     """用于在线程间发送信号的辅助类"""
@@ -180,6 +181,9 @@ class MainWindow(QMainWindow):
         self.config = ConfigManager()
         self.logger = LogManager()
         self.task_manager = TaskManager()
+        self.ytdlp_manager = YtDlpManager()
+        self.ytdlp_timer = QTimer(self)
+        self.ytdlp_timer.timeout.connect(self.refresh_ytdlp_status)
 
         # 创建信号发射器
         self.signal_emitter = WebhookSignalEmitter()
@@ -190,7 +194,11 @@ class MainWindow(QMainWindow):
         
         # 初始化界面
         self.init_ui()
-        
+
+        # 每天最多检查一次 yt-dlp 新版本，只提示不自动安装
+        self.ytdlp_manager.maybe_check_async()
+        QTimer.singleShot(800, self.refresh_ytdlp_status)
+
         # 启动定时刷新
         self.refresh_timer = QTimer()
         self.refresh_timer.timeout.connect(self.refresh_task_list)
@@ -602,7 +610,28 @@ class MainWindow(QMainWindow):
         self.name_input.setPlaceholderText("可选，留空则自动识别")
         self.name_input.setMinimumHeight(44)
         input_layout.addRow("视频名称:", self.name_input)
-        
+
+        # 分段下载参数（传输层跳过首尾片段）
+        self.skip_start_input = QDoubleSpinBox()
+        self.skip_start_input.setRange(0, 86400)
+        self.skip_start_input.setDecimals(1)
+        self.skip_start_input.setSuffix(" 秒")
+        self.skip_start_input.setToolTip("不传输开头的这些秒数；m3u8 按分片边界切割")
+        self.skip_start_input.setMinimumHeight(44)
+        input_layout.addRow("跳过开头:", self.skip_start_input)
+
+        self.skip_end_input = QDoubleSpinBox()
+        self.skip_end_input.setRange(0, 86400)
+        self.skip_end_input.setDecimals(1)
+        self.skip_end_input.setSuffix(" 秒")
+        self.skip_end_input.setToolTip("不传输结尾的这些秒数；直播流不支持分段下载")
+        self.skip_end_input.setMinimumHeight(44)
+        input_layout.addRow("跳过结尾:", self.skip_end_input)
+
+        self.exact_cut_checkbox = QCheckBox("精确切点（强制关键帧，重编码，较慢）")
+        self.exact_cut_checkbox.setToolTip("仅对 yt-dlp 通道生效；默认按关键帧对齐，切点可能有偏差")
+        input_layout.addRow("", self.exact_cut_checkbox)
+
         # 提交按钮和清空按钮
         btn_layout = QHBoxLayout()
         btn_layout.setSpacing(12)
@@ -738,6 +767,56 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(download_group)
 
+        # yt-dlp 更新
+        updater_group = QGroupBox("下载器更新（yt-dlp）")
+        updater_layout = QFormLayout(updater_group)
+        updater_layout.setSpacing(10)
+        updater_layout.setContentsMargins(16, 20, 16, 16)
+        updater_layout.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        updater_layout.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        self.ytdlp_version_label = QLabel("未检测")
+        self.ytdlp_version_label.setStyleSheet("color: #2c3e50; font-size: 13px;")
+        updater_layout.addRow("当前版本:", self.ytdlp_version_label)
+
+        self.ytdlp_status_label = QLabel("正在读取…")
+        self.ytdlp_status_label.setWordWrap(True)
+        self.ytdlp_status_label.setStyleSheet("color: #6c757d; font-size: 12px;")
+        updater_layout.addRow("状态:", self.ytdlp_status_label)
+
+        self.ytdlp_progress = QProgressBar()
+        self.ytdlp_progress.setRange(0, 100)
+        self.ytdlp_progress.setMinimumHeight(18)
+        self.ytdlp_progress.hide()
+        updater_layout.addRow("", self.ytdlp_progress)
+
+        updater_btns = QHBoxLayout()
+        updater_btns.setSpacing(8)
+        self.ytdlp_check_btn = QPushButton("检查更新")
+        self.ytdlp_check_btn.setObjectName("secondary")
+        self.ytdlp_check_btn.setMinimumHeight(40)
+        self.ytdlp_check_btn.clicked.connect(self.check_ytdlp_update)
+        self.ytdlp_update_btn = QPushButton("立即更新")
+        self.ytdlp_update_btn.setObjectName("success")
+        self.ytdlp_update_btn.setMinimumHeight(40)
+        self.ytdlp_update_btn.clicked.connect(self.update_ytdlp)
+        self.ytdlp_rollback_btn = QPushButton("回滚")
+        self.ytdlp_rollback_btn.setObjectName("secondary")
+        self.ytdlp_rollback_btn.setMinimumHeight(40)
+        self.ytdlp_rollback_btn.clicked.connect(self.rollback_ytdlp)
+        updater_btns.addWidget(self.ytdlp_check_btn)
+        updater_btns.addWidget(self.ytdlp_update_btn)
+        updater_btns.addWidget(self.ytdlp_rollback_btn)
+        updater_btns.addStretch()
+        updater_layout.addRow("", updater_btns)
+
+        updater_hint = QLabel("更新下载独立的 yt-dlp 到项目 tools/ 目录，只影响之后新建的任务；保留上一版可回滚。")
+        updater_hint.setWordWrap(True)
+        updater_hint.setStyleSheet("color: #6c757d; font-size: 11px;")
+        updater_layout.addRow("", updater_hint)
+
+        layout.addWidget(updater_group)
+
         # Webhook 设置
         webhook_group = QGroupBox("推送接收设置")
         webhook_layout = QFormLayout(webhook_group)
@@ -827,9 +906,61 @@ class MainWindow(QMainWindow):
         
         layout.addLayout(btn_layout)
         layout.addStretch()
-        
+
+        self.refresh_ytdlp_status()
         return settings_widget
-    
+
+    def refresh_ytdlp_status(self):
+        """把 yt-dlp 管理器状态同步到设置页控件（只读内存快照）"""
+        if not hasattr(self, 'ytdlp_status_label'):
+            return
+        try:
+            state = self.ytdlp_manager.snapshot()
+        except Exception as exc:
+            self.ytdlp_status_label.setText(f'读取状态失败：{exc}')
+            return
+
+        current = state.get('current_version') or '未检测到'
+        latest = state.get('latest_version') or ''
+        self.ytdlp_version_label.setText(
+            current + (f'（最新 {latest}）' if latest else '')
+        )
+        self.ytdlp_status_label.setText(state.get('message') or '')
+
+        show_bar = state.get('status') in ('downloading', 'installing', 'rolling_back')
+        self.ytdlp_progress.setVisible(show_bar)
+        self.ytdlp_progress.setValue(int(state.get('progress') or 0))
+
+        busy = bool(state.get('busy'))
+        self.ytdlp_check_btn.setEnabled(not busy)
+        self.ytdlp_update_btn.setEnabled(
+            not busy and bool(state.get('update_available')) and bool(state.get('can_update'))
+        )
+        self.ytdlp_rollback_btn.setEnabled(not busy and bool(state.get('can_rollback')))
+
+        if busy:
+            self.ytdlp_timer.start(1500)
+        else:
+            self.ytdlp_timer.stop()
+
+    def check_ytdlp_update(self):
+        self.ytdlp_manager.check_async()
+        self.refresh_ytdlp_status()
+
+    def update_ytdlp(self):
+        self.ytdlp_manager.update_async()
+        self.refresh_ytdlp_status()
+
+    def rollback_ytdlp(self):
+        reply = QMessageBox.question(
+            self, "确认回滚",
+            "确定回滚到上一个 yt-dlp 版本吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.ytdlp_manager.rollback_async()
+            self.refresh_ytdlp_status()
+
     def add_download_task(self):
         """添加下载任务"""
         url = self.url_input.text().strip()
@@ -841,12 +972,23 @@ class MainWindow(QMainWindow):
         
         # 添加任务
         try:
-            task = self.task_manager.add_task(url, custom_name)
-            self.logger.info(f"成功添加任务: {task.task_id}")
-            
+            skip_start = self.skip_start_input.value()
+            skip_end = self.skip_end_input.value()
+            exact_cut = self.exact_cut_checkbox.isChecked()
+            task = self.task_manager.add_task(
+                url, custom_name,
+                skip_start=skip_start, skip_end=skip_end, exact_cut=exact_cut,
+            )
+            self.logger.info(
+                f"成功添加任务: {task.task_id}, skip={skip_start}/{skip_end}, exact_cut={exact_cut}"
+            )
+
             # 清空输入框
             self.url_input.clear()
             self.name_input.clear()
+            self.skip_start_input.setValue(0)
+            self.skip_end_input.setValue(0)
+            self.exact_cut_checkbox.setChecked(False)
             
             # 刷新任务列表
             self.refresh_task_list()
@@ -890,7 +1032,17 @@ class MainWindow(QMainWindow):
             item = self.task_table.item(row, 1)
             if item is None or item.text() != video_name:
                 self.task_table.setItem(row, 1, QTableWidgetItem(video_name))
-            
+            item = self.task_table.item(row, 1)
+            if item is not None:
+                skip_parts = []
+                if task.skip_start > 0:
+                    skip_parts.append(f"跳过开头 {task.skip_start:g} 秒")
+                if task.skip_end > 0:
+                    skip_parts.append(f"跳过结尾 {task.skip_end:g} 秒")
+                if task.exact_cut and skip_parts:
+                    skip_parts.append("精确切点")
+                item.setToolTip(' · '.join(skip_parts))
+
             # 链接（截断显示）
             url_display = task.url[:50] + "..." if len(task.url) > 50 else task.url
             item = self.task_table.item(row, 2)

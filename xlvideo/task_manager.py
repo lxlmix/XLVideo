@@ -55,26 +55,33 @@ class TaskManager:
             self.task_counter += 1
             return self.task_counter
     
-    def add_task(self, url: str, custom_name: str = "", headers: Optional[dict] = None) -> DownloadTask:
+    def add_task(self, url: str, custom_name: str = "", headers: Optional[dict] = None,
+                 skip_start=0, skip_end=0, exact_cut: bool = False) -> DownloadTask:
         """
         添加新的下载任务
-        
+
         Args:
             url: 视频链接
             custom_name: 自定义视频名称
             headers: 附加请求头（如 Referer），webhook 推送场景使用
-            
+            skip_start: 跳过开头秒数（传输层不下载）
+            skip_end: 跳过结尾秒数（传输层不下载）
+            exact_cut: yt-dlp 是否在切点强制关键帧（重编码，更精确）
+
         Returns:
             DownloadTask: 新创建的任务对象
         """
         # 生成任务 ID
         task_id = self._get_next_task_id()
-        
+
         # 自定义名称统一净化，防止路径穿越 / 非法字符导致下载失败
         safe_name = sanitize_filename(custom_name) if custom_name else ""
-        
+
         # 创建任务
-        task = DownloadTask(task_id, url, safe_name, headers)
+        task = DownloadTask(
+            task_id, url, safe_name, headers,
+            skip_start=skip_start, skip_end=skip_end, exact_cut=exact_cut,
+        )
         
         # 添加到任务列表
         with self.tasks_lock:

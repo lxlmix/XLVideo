@@ -20,3 +20,9 @@ port = 5001
 user_agent =
 ; 可选：自定义 Referer，部分防盗链站点需要，留空则不附加
 referer =
+
+[ytdlp]
+; 每天最多检查一次 yt-dlp 新版本，只提示不自动安装
+auto_check = true
+; 上次检查时间，由程序自动写入
+last_check =
