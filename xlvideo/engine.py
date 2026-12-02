@@ -133,36 +133,58 @@ def format_hms(seconds: float, round_up: bool = False) -> str:
     return f'{hours:02d}:{minutes:02d}:{secs:02d}'
 
 
-def build_custom_range(skip_start, skip_end, duration: float):
-    """构造 N_m3u8DL-RE ``--custom-range`` 值。
+def parse_m3u8_segments(text: str):
+    """解析 m3u8 分片时间轴，返回 ``(各分片起始秒数列表, 总时长秒)``。"""
+    starts = []
+    acc = 0.0
+    for line in text.splitlines():
+        match = re.match(r'^\s*#EXTINF:\s*([0-9]*\.?[0-9]+)', line)
+        if match:
+            starts.append(acc)
+            acc += float(match.group(1))
+    return starts, acc
+
+
+def build_custom_range(skip_start, skip_end, segments):
+    """把"跳过前 X 秒 / 后 Y 秒"换算成 N_m3u8DL-RE 的**分片索引**区间。
 
     返回 ``(range_value, error)``；无跳过需求时 range_value 为 None。
-    按分片起始时间筛选，边界误差不超过一个分片；起点向上取整、终点向下取整。
+    ``segments`` 为 ``(各分片起始秒数列表, 总时长)``，由 :func:`parse_m3u8_segments`
+    解析得到。
+
+    N_m3u8DL-RE 的 ``--custom-range`` 纯数字是分片序号（官方示例 ``0-10``），
+    而时间格式（HH:MM / HH:MM:SS）在部分 VOD 清单上会解析成 0 个分片并静默失败。
+    因此按 EXTINF 时间轴换算出分片索引，边界误差不超过一个分片。
     """
     start = parse_skip_seconds(skip_start)
     end = parse_skip_seconds(skip_end)
     if start <= 0 and end <= 0:
         return None, ''
-    stop = duration - end
-    if stop <= start:
+    starts, duration = segments
+    if not starts:
+        return None, '无法解析 m3u8 分片时间轴，不能应用跳过参数'
+    stop_time = duration - end
+    if stop_time <= start:
         return None, (
-            f'跳过参数无效：可下载区间为空（清单时长 {duration:.1f} 秒，'
+            f'跳过参数无效：可下载区间为空（时长 {duration:.1f} 秒，'
             f'跳过开头 {start:.1f} 秒、结尾 {end:.1f} 秒）'
         )
-    start_text = format_hms(start, round_up=True)
-    stop_text = format_hms(stop)
-    if start_text >= stop_text:
+    # 起点：第一个起始时间 >= start 的分片；终点：最后一个起始时间 <= stop_time 的分片
+    start_index = next((i for i, t in enumerate(starts) if t >= start), len(starts) - 1)
+    end_index = max((i for i, t in enumerate(starts) if t <= stop_time), default=-1)
+    if end_index <= start_index:
         return None, (
-            f'跳过参数无效：按分片边界计算后可下载区间为空（清单时长 {duration:.1f} 秒，'
+            f'跳过参数无效：按分片边界计算后可下载区间为空（时长 {duration:.1f} 秒，'
             f'跳过开头 {start:.1f} 秒、结尾 {end:.1f} 秒）'
         )
-    return f'{start_text}-{stop_text}', ''
+    return f'{start_index}-{end_index}', ''
 
 
-def fetch_m3u8_duration(url: str, headers: dict, logger) -> float:
-    """读取 m3u8（必要时跟随 master playlist 的首个子流）累计 EXTINF 时长。
+def fetch_m3u8_segments(url: str, headers: dict, logger):
+    """读取 m3u8 分片时间轴，返回 ``(各分片起始秒数列表, 总时长)``。
 
-    只对点播清单有意义；直播清单没有 ENDLIST，时长会随刷新变化，拒绝计算。
+    必要时跟随 master playlist 的首个子流。只对点播清单有意义；
+    直播清单没有 ENDLIST，时长会随刷新变化，拒绝计算。
     """
     import requests
 
@@ -195,12 +217,11 @@ def fetch_m3u8_duration(url: str, headers: dict, logger) -> float:
 
         if '#EXT-X-ENDLIST' not in text:
             raise RuntimeError('直播流不支持分段下载（清单无 ENDLIST，时长不固定）')
-        matches = re.findall(r'^#EXTINF:\s*([0-9]*\.?[0-9]+)', text, re.MULTILINE)
-        if not matches:
+        starts, duration = parse_m3u8_segments(text)
+        if not starts:
             raise RuntimeError('无法从 m3u8 清单解析分片时长，无法确定跳过结尾的位置')
-        duration = sum(float(value) for value in matches)
-        logger.debug(f'm3u8 清单时长: {duration:.1f} 秒 ({current})')
-        return duration
+        logger.debug(f'm3u8 清单: {len(starts)} 个分片，时长 {duration:.1f} 秒 ({current})')
+        return starts, duration
     raise RuntimeError('m3u8 主清单层级过深，无法解析时长')
 
 
@@ -533,6 +554,33 @@ class DownloadEngine:
             task.error_message = str(e)
             task.update_status(DownloadStatus.FAILED)
     
+    @staticmethod
+    def _find_downloaded_file(save_dir: str, video_name: str) -> Optional[str]:
+        """在保存目录中查找以 video_name 为准的非空成品文件。
+
+        N_m3u8DL-RE 输出名形如 ``<name>.mp4`` / ``<name>.mkv`` / ``<name>.ts``；
+        开启 mux 时也可能直接是 ``<name>.mp4``。用它作为"进程退出码 0 但可能
+        什么都没下"的最终防线。排除 .part / .tmp 等中间文件。
+        """
+        if not os.path.isdir(save_dir):
+            return None
+        intermediates = ('.part', '.tmp', '. downloading', '.json')
+        try:
+            for entry in os.listdir(save_dir):
+                if entry.startswith('.') or entry.endswith(intermediates):
+                    continue
+                if not entry.startswith(video_name):
+                    continue
+                tail = entry[len(video_name):]
+                if not tail.startswith('.'):
+                    continue
+                path = os.path.join(save_dir, entry)
+                if os.path.isfile(path) and os.path.getsize(path) > 0:
+                    return path
+        except OSError:
+            return None
+        return None
+
     def _download_with_n_m3u8dl_re(self, task: DownloadTask, progress_callback: Optional[Callable] = None):
         """
         使用 N_m3u8DL-RE 下载视频
@@ -565,8 +613,8 @@ class DownloadEngine:
                     probe_headers['User-Agent'] = self.config.get_user_agent()
                 if not probe_headers.get('Referer') and self.config.get_referer():
                     probe_headers['Referer'] = self.config.get_referer()
-                duration = fetch_m3u8_duration(task.url, probe_headers, self.logger)
-                custom_range, error = build_custom_range(task.skip_start, task.skip_end, duration)
+                segments = fetch_m3u8_segments(task.url, probe_headers, self.logger)
+                custom_range, error = build_custom_range(task.skip_start, task.skip_end, segments)
                 if error:
                     raise RuntimeError(error)
             except Exception as exc:
@@ -631,12 +679,21 @@ class DownloadEngine:
             # 读取输出并解析进度
             key_error = False
             key_error_detail = ''
+            # N_m3u8DL-RE 在某些失败场景（如 custom-range 选中 0 段）会打印
+            # "ERROR: Failed" 却以退出码 0 结束，必须主动识别，否则误报成功。
+            process_error = ''
             for line in task.process.stdout:
                 if not task.should_resume():
                     break
                 
                 line = line.strip()
                 
+                # 捕获下载器自报的错误行（形如 "16:42:11 ERROR: Failed"）
+                if not process_error:
+                    match_err = re.search(r'\bERROR\s*:\s*(.+)', line, re.IGNORECASE)
+                    if match_err and 'Failed to get KEY' not in line:
+                        process_error = match_err.group(1).strip()[:200]
+
                 # 解析进度信息
                 if '%' in line:
                     match = re.search(r'(\d+\.?\d*)%', line)
@@ -675,7 +732,18 @@ class DownloadEngine:
                     '请确认密钥地址可访问，或检查播放列表的加密方式'
                 )
                 self.logger.error(f"任务 {task.task_id}: {task.error_message}")
+            elif process_error:
+                # 下载器自报失败（即使退出码为 0，也不能当成功）
+                task.update_status(DownloadStatus.FAILED)
+                task.error_message = f'N_m3u8DL-RE 下载失败: {process_error}'
+                self.logger.error(f"任务 {task.task_id}: {task.error_message}")
             elif return_code == 0:
+                # 最终防线：确认确实产出了非空视频文件（含分段区间无匹配的场景）
+                if not self._find_downloaded_file(save_dir, video_name):
+                    task.update_status(DownloadStatus.FAILED)
+                    task.error_message = 'N_m3u8DL-RE 报告完成，但未找到输出文件（分段区间可能无匹配分片）'
+                    self.logger.error(f"任务 {task.task_id}: {task.error_message}")
+                    return
                 task.update_progress(100.0)
 
                 # 检查是否需要转换为MP4
