@@ -14,6 +14,7 @@
 import hashlib
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tarfile
@@ -134,6 +135,12 @@ def resolve_tool(name: str, config: Optional[ConfigManager] = None) -> str:
     return name
 
 
+def _short_version(line: str) -> str:
+    """从 ``ffmpeg version 9.0.2-...`` 首行提取 9.0.2 这样的短版本号"""
+    m = re.search(r'version\s+(\d+\.\d+(?:\.\d+)?)', line or '')
+    return m.group(1) if m else '已检测到'
+
+
 def _probe(path: str) -> Tuple[bool, str]:
     """执行 <tool> -version，返回 (是否可用, 版本首行)"""
     try:
@@ -182,6 +189,7 @@ class ToolsManager:
             'ffmpeg_available': False,
             'ffprobe_available': False,
             'version': '',
+            'ffprobe_version': '',
             'progress': 0.0,
             'error': '',
             'source': '',  # 当前正在尝试的下载源域名
@@ -217,8 +225,9 @@ class ToolsManager:
         state['tools_dir'] = self.tools_dir or ''
         status = state['status']
         if status == STATE_READY:
-            version = state['version'] or '已检测到'
-            state['message'] = f'FFmpeg 已就绪（{version}）'
+            ffmpeg_ver = _short_version(state['version'])
+            ffprobe_ver = _short_version(state.get('ffprobe_version', ''))
+            state['message'] = f'FFmpeg 就绪 · ffmpeg {ffmpeg_ver} / ffprobe {ffprobe_ver}'
         elif status == STATE_DOWNLOADING:
             source = f'（{state["source"]}）' if state.get('source') else ''
             state['message'] = f'正在下载 FFmpeg{source}… {state["progress"]:.0f}%'
@@ -237,7 +246,7 @@ class ToolsManager:
     def detect(self) -> dict:
         """检测 ffmpeg / ffprobe 是否可用（页面加载、手动重新检测、安装完成后调用）"""
         ffmpeg_ok, version = _probe(resolve_tool('ffmpeg'))
-        ffprobe_ok, _ = _probe(resolve_tool('ffprobe'))
+        ffprobe_ok, ffprobe_version = _probe(resolve_tool('ffprobe'))
 
         with self._lock:
             if self._state['status'] == STATE_DOWNLOADING:
@@ -252,6 +261,7 @@ class ToolsManager:
                     ffmpeg_available=True,
                     ffprobe_available=True,
                     version=version,
+                    ffprobe_version=ffprobe_version,
                     error='',
                     progress=100.0,
                 )
@@ -266,6 +276,7 @@ class ToolsManager:
                     ffmpeg_available=ffmpeg_ok,
                     ffprobe_available=ffprobe_ok,
                     version='',
+                    ffprobe_version='',
                     error=f'未检测到 {" 和 ".join(missing)}，部分功能不可用',
                     progress=0.0,
                 )
@@ -294,6 +305,7 @@ class ToolsManager:
                 error='',
                 progress=0.0,
                 version='',
+                ffprobe_version='',
                 source='',
             )
 
