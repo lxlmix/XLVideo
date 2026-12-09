@@ -13,6 +13,7 @@ import json
 from datetime import datetime
 from threading import Thread
 
+from xlvideo import __version__
 from xlvideo.config import ConfigManager
 from xlvideo.logger import LogManager
 from xlvideo.task_manager import TaskManager
@@ -321,7 +322,7 @@ class MainWindow(DesktopTabsMixin, QMainWindow):
     
     def init_ui(self):
         """初始化用户界面：左侧导航 + 右侧 QStackedWidget"""
-        self.setWindowTitle('XLVideo - 视频下载器')
+        self.setWindowTitle(f'XLVideo - 视频下载器 v{__version__}')
         app_icon = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app.ico')
         if os.path.isfile(app_icon):
             self.setWindowIcon(QIcon(app_icon))

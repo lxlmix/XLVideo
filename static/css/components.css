@@ -30,20 +30,11 @@
   padding: 0 24px 26px;
 }
 .brand-mark {
-  display: flex;
-  align-items: flex-end;
-  gap: 3px;
   width: 34px;
   height: 34px;
-  padding: 7px 6px;
-  background: var(--color-accent);
-  border-radius: var(--radius-sm);
-  box-shadow: 0 4px 12px rgba(43, 92, 255, .26);
+  flex: none;
+  object-fit: contain;
 }
-.brand-mark span { flex: 1; background: #fff; border-radius: 1px; }
-.brand-mark span:nth-child(1) { height: 45%; opacity: .72; }
-.brand-mark span:nth-child(2) { height: 100%; }
-.brand-mark span:nth-child(3) { height: 68%; opacity: .85; }
 .brand-copy { display: flex; flex-direction: column; line-height: 1.25; }
 .brand-copy strong {
   font-family: var(--font-display);
