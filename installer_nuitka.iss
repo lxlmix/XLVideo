@@ -1,27 +1,26 @@
-; XLVideo Windows 安装包脚本（Nuitka 版，Inno Setup 6）
+; XLVideo Windows 安装包脚本（正式发行版，Inno Setup 6）
 ; 编译方式：ISCC.exe installer_nuitka.iss
 ; 源目录：dist\XLVideo_Nuitka\（Nuitka --standalone 产物，平铺结构，无 _internal）
 ;
-; 与 PyInstaller 版 installer.iss 的区别：
-;   - AppId 不同：两个安装包视为不同程序，互不覆盖、互不误卸载。
-;   - 默认安装目录不同：{userappdata}\XLVideo-Nuitka，可与 PyInstaller 版共存。
-;   - 输出文件名不同：XLVideo_Nuitka_Setup.exe。
+; 说明：
+;   - AppId 与 installer.iss（PyInstaller 版）一致，代表同一个应用，
+;     旧版可直接覆盖升级，不会出现两个 XLVideo 并存。
+;   - 默认安装到 {userappdata}\XLVideo，避免 Program Files 无写权限。
 
 #define MyAppName "XLVideo"
 #define MyAppVersion "1.0.1"
 #define MyAppPublisher "XLVideo Team"
 #define MyAppExeName "XLVideo.exe"
-#define MyBuildName "XLVideo (Nuitka)"
 
 [Setup]
-AppId={{B7E4A2C9-3F81-4D62-8A15-9C6E7D0B3F58}
-AppName={#MyBuildName}
+AppId={{8F3C1D5A-7B2E-4A19-9C63-2E5D8A1F4B70}
+AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-DefaultDirName={userappdata}\XLVideo-Nuitka
-DefaultGroupName={#MyBuildName}
+DefaultDirName={userappdata}\{#MyAppName}
+DefaultGroupName={#MyAppName}
 OutputDir=.
-OutputBaseFilename=XLVideo_Nuitka_Setup
+OutputBaseFilename=XLVideo_Setup_{#MyAppVersion}_x64
 SetupIconFile=app.ico
 Compression=lzma2
 SolidCompression=yes
@@ -45,14 +44,19 @@ english.RunApp=Run XLVideo now
 Name: "desktopicon"; Description: "{cm:DesktopIcon}"; GroupDescription: "Additional tasks:"
 Name: "quicklaunchicon"; Description: "{cm:QuickLaunchIcon}"; GroupDescription: "Additional tasks:"; Flags: unchecked
 
+[InstallDelete]
+; 覆盖旧版（PyInstaller 构建）时清理其特有的 _internal 运行库目录，避免残留。
+; 只删程序自身的运行库目录，不涉及 config.ini / downloads / logs 等用户数据。
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Files]
 Source: "dist\XLVideo_Nuitka\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\{#MyBuildName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"
-Name: "{group}\Uninstall {#MyBuildName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyBuildName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
-Name: "{userappdata}\Microsoft\Internet Explorer\Quick Launch\{#MyBuildName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: quicklaunchicon
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"
+Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{userappdata}\Microsoft\Internet Explorer\Quick Launch\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: quicklaunchicon
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:RunApp}"; Flags: nowait postinstall skipifsilent

@@ -66,3 +66,7 @@ tools/*.exe
 XLVideo_Setup.exe
 XLVideo_Nuitka_Setup.exe
 *_Setup.exe
+
+# 发行包（绿色版 zip / 重命名后的安装包，不入库）
+XLVideo_*_x64.zip
+XLVideo_Setup_*.exe
