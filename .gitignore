@@ -61,3 +61,8 @@ htmlcov/
 
 # 本地工具二进制（运行时下载，不入库）
 tools/*.exe
+
+# 本地构建的安装包（体积大，不入库；构建方式见 build_exe.py / build_nuitka.py）
+XLVideo_Setup.exe
+XLVideo_Nuitka_Setup.exe
+*_Setup.exe
