@@ -590,7 +590,7 @@ class DownloadEngine:
             progress_callback: 进度回调函数
         """
         save_dir = self.config.get_save_directory()
-        n_m3u8dl_re_path = self.config.get_n_m3u8dl_re_path()
+        n_m3u8dl_re_path = resolve_tool('n_m3u8dl_re', self.config)
         
         # N_m3u8DL-RE 启动时会强制检查 ffmpeg，找不到直接抛 FileNotFoundException。
         # 运行时下载的 ffmpeg 位于 XLVIDEO_TOOLS_DIR，不在系统 PATH 中，必须显式传入或注入 PATH。
@@ -602,6 +602,17 @@ class DownloadEngine:
             task.update_status(DownloadStatus.FAILED)
             self.logger.error(f"任务 {task.task_id}: {message}")
             return
+
+        if not (os.sep in n_m3u8dl_re_path or '/' in n_m3u8dl_re_path):
+            if shutil.which(n_m3u8dl_re_path, path=build_child_env(self.config).get('PATH', '')) is None:
+                message = (
+                    '未检测到 N_m3u8DL-RE，m3u8 下载无法继续。'
+                    '请到「设置 → N_m3u8DL-RE」下载，或指定包含该程序的目录'
+                )
+                task.error_message = message
+                task.update_status(DownloadStatus.FAILED)
+                self.logger.error(f"任务 {task.task_id}: {message}")
+                return
 
         # 分段下载：N_m3u8DL-RE 的 --custom-range 需要明确的起止点，先读清单时长。
         # 直播清单（无 ENDLIST）和解析失败的情况直接失败，不静默下载完整视频。
@@ -628,11 +639,11 @@ class DownloadEngine:
         # 使用自定义名称（先净化），如果没有则使用默认名称
         video_name = sanitize_filename(task.custom_name) if task.custom_name else f"video_{task.task_id}"
         
-        # 构建 N_m3u8DL-RE 命令
-        if n_m3u8dl_re_path and os.path.exists(n_m3u8dl_re_path):
+        # 构建 N_m3u8DL-RE 命令：自定义目录 > 默认 tools > 旧配置 > PATH
+        if n_m3u8dl_re_path and (os.sep in n_m3u8dl_re_path or '/' in n_m3u8dl_re_path):
             cmd = [n_m3u8dl_re_path]
         else:
-            cmd = ['N_m3u8DL-RE']
+            cmd = [n_m3u8dl_re_path or 'N_m3u8DL-RE']
         
         cmd.extend([
             task.url,

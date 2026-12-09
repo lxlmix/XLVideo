@@ -10,6 +10,9 @@
 - 所有候选共用同一 SHA256 校验值；镜像地址仅替换 URL 前缀，不改变校验值。
 - 安装过程在后台线程执行，状态保存在内存缓存；前端轮询只读缓存，不反复起子进程。
   下载支持取消：通过 threading.Event + 关闭当前 response 双重手段中断阻塞的流式读取。
+- 支持 linux-x64（tar.xz）与 windows-x64（zip），固定同一个 autobuild 版本。
+- 目录解析统一走 xlvideo.tool_paths：自定义目录 > 默认 tools > 旧配置路径 > PATH。
+  桌面端不再需要把项目 tools 写死在模块状态里。
 """
 import hashlib
 import os
@@ -20,21 +23,47 @@ import subprocess
 import tarfile
 import threading
 import time
+import zipfile
 from typing import Optional, Tuple
 
 import requests
 
 from xlvideo.config import ConfigManager
 from xlvideo.logger import LogManager
+from xlvideo.tool_paths import (
+    base_tools_dir,
+    binary_filename,
+    build_child_env,
+    dir_status,
+    effective_tool_dir,
+    resolve_tool,
+    resolve_tool_info,
+    set_tools_dir,
+)
 
 # FFmpeg-Builds GPL static：基于 n9.0.2 + 982 commits，固定 autobuild 而非 latest。
-# libx264/libx265/libass/libmp3lame 静态链接，glibc >= 2.28；仅提取 ffmpeg / ffprobe。
-FFMPEG_URL = (
+# libx264/libx265/libass/libmp3lame 静态链接；linux 构建要求 glibc >= 2.28。
+_RELEASE_BASE = (
     'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/'
     'autobuild-2026-11-26-12-56/'
-    'ffmpeg-n9.0.2-982-g836df4e858-linux64-gpl-9.0.tar.xz'
 )
-FFMPEG_SHA256 = '82068bd0a5d5d7a5265fb2798e0ffb5d50b5664355fe42e1ee96cc00a10d8dfb'
+FFMPEG_ASSETS = {
+    'linux': {
+        'url': _RELEASE_BASE + 'ffmpeg-n9.0.2-982-g836df4e858-linux64-gpl-9.0.tar.xz',
+        'sha256': '82068bd0a5d5d7a5265fb2798e0ffb5d50b5664355fe42e1ee96cc00a10d8dfb',
+        'archive': 'tar.xz',
+        'suffix': '',
+    },
+    'windows': {
+        'url': _RELEASE_BASE + 'ffmpeg-n9.0.2-982-g836df4e858-win64-gpl-9.0.zip',
+        'sha256': '27996edde8b2d2a51239bad22251bfdfd44db143b54af804c2031fc780836f50',
+        'archive': 'zip',
+        'suffix': '.exe',
+    },
+}
+# 兼容旧引用：默认资产仍是 linux 构建，实际下载按平台选择。
+FFMPEG_URL = FFMPEG_ASSETS['linux']['url']
+FFMPEG_SHA256 = FFMPEG_ASSETS['linux']['sha256']
 
 # GitHub 加速前缀，按优先级排列。下载时逐个尝试，全部失败才回退官方地址。
 # 每个前缀只作为 URL 前缀拼接，SHA256 校验值不变，内容不符即切换下一个源。
@@ -60,79 +89,25 @@ class DownloadCancelled(Exception):
 
 
 def get_tools_dir() -> str:
-    """获取外部工具持久化目录（仅 Docker 端设置该环境变量）"""
-    return os.getenv('XLVIDEO_TOOLS_DIR', '').strip()
+    """兼容旧调用：返回默认工具目录（自定义目录请用 tool_paths）。"""
+    return base_tools_dir()
 
 
-def build_child_env() -> dict:
-    """构造子进程环境：把运行时工具目录前置到 PATH。
-
-    N_m3u8DL-RE 等外部程序只从 PATH 查找 ffmpeg；Docker 镜像里的 ffmpeg
-    位于 /app/tools，不在系统 PATH 中，必须显式注入，否则会报
-    ``ffmpeg not found``。对不存在的目录前置也无副作用。
-    """
-    env = os.environ.copy()
-    tools_dir = get_tools_dir()
-    if tools_dir:
-        current = env.get('PATH', '')
-        env['PATH'] = tools_dir + os.pathsep + current if current else tools_dir
-    return env
-
-
-def _is_supported_platform() -> bool:
-    """当前是否允许自动安装：仅 linux-x64 的静态构建受支持"""
-    if platform.system() != 'Linux':
-        return False
+def _machine_is_x64() -> bool:
     return platform.machine().lower() in ('x86_64', 'amd64')
 
 
-def _sibling_name(name: str, ffmpeg_path: str) -> str:
-    """在同一个目录/同一命名风格下取兄弟工具（修复 ffprobe 误用 ffmpeg 路径的问题）"""
-    if not ffmpeg_path or os.sep not in ffmpeg_path and '/' not in ffmpeg_path:
-        return name
-    ext = os.path.splitext(ffmpeg_path)[1]
-    return os.path.join(os.path.dirname(ffmpeg_path), name + ext)
+def _is_supported_platform() -> bool:
+    """当前是否允许自动安装：linux-x64 与 windows-x64 的静态构建可用"""
+    system = platform.system()
+    return (system == 'Linux' or system == 'Windows') and _machine_is_x64()
 
 
-def resolve_tool(name: str, config: Optional[ConfigManager] = None) -> str:
-    """统一解析外部工具路径。
-
-    优先级：XLVIDEO_TOOLS_DIR（运行时下载）→ config.ini 配置路径 → 系统 PATH（裸名）。
-    ffprobe 特殊处理：若 ffmpeg 来自显式路径，则取同目录兄弟文件，而不是复用 ffmpeg 路径。
-    """
-    tools_dir = get_tools_dir()
-    if tools_dir:
-        candidates = [os.path.join(tools_dir, name)]
-        if os.name == 'nt':
-            candidates.append(os.path.join(tools_dir, name + '.exe'))
-        for candidate in candidates:
-            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                return candidate
-
-    if config is None:
-        try:
-            config = ConfigManager()
-        except Exception:
-            config = None
-
-    if config and name == 'ffmpeg':
-        configured = (config.get_ffmpeg_path() or '').strip()
-        if configured and os.path.isfile(configured):
-            return configured
-        # 兼容用户在配置中填写二进制所在目录（yt-dlp 的 --ffmpeg-location 支持目录）
-        if configured and os.path.isdir(configured):
-            for candidate_name in ('ffmpeg', 'ffmpeg.exe'):
-                candidate = os.path.join(configured, candidate_name)
-                if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                    return candidate
-
-    if name == 'ffprobe':
-        ffmpeg_path = resolve_tool('ffmpeg', config)
-        if ffmpeg_path != 'ffmpeg':
-            sibling = _sibling_name('ffprobe', ffmpeg_path)
-            if os.path.isfile(sibling) and os.access(sibling, os.X_OK):
-                return sibling
-    return name
+def _current_asset() -> dict:
+    """按当前平台选择固定版本的下载资产。"""
+    if platform.system() == 'Windows' and _machine_is_x64():
+        return FFMPEG_ASSETS['windows']
+    return FFMPEG_ASSETS['linux']
 
 
 def _short_version(line: str) -> str:
@@ -177,13 +152,14 @@ class ToolsManager:
 
     def _initialize(self):
         self._lock = threading.RLock()
-        self.tools_dir = get_tools_dir()
+        self.config = ConfigManager()
         self.mirror = os.getenv('XLVIDEO_FFMPEG_MIRROR', '').strip()
         self.logger = LogManager()
         # 取消机制：Event 供下载循环检查；response 引用供 cancel() 关闭以打断阻塞读取
         self._cancel_event = threading.Event()
         self._current_response = None
         self._selected_mirror = ''
+        self._install_dir = ''
         self._state = {
             'status': STATE_UNKNOWN,
             'ffmpeg_available': False,
@@ -193,7 +169,27 @@ class ToolsManager:
             'progress': 0.0,
             'error': '',
             'source': '',  # 当前正在尝试的下载源域名
+            'ffmpeg_path': '',
+            'ffprobe_path': '',
+            'resolved_source': '',
+            'installed_in_dir': False,
+            'configured_dir': '',
+            'fell_back': False,
         }
+
+    @property
+    def tools_dir(self) -> str:
+        """当前下载/安装落点：自定义目录存在则用它，否则默认 tools。"""
+        return effective_tool_dir('ffmpeg', self.config)
+
+    def _installed_in_dir(self) -> bool:
+        directory = self.tools_dir
+        if not directory:
+            return False
+        return all(
+            os.path.isfile(os.path.join(directory, binary_filename(tool)))
+            for tool in ('ffmpeg', 'ffprobe')
+        )
 
     @property
     def can_install(self) -> bool:
@@ -201,10 +197,10 @@ class ToolsManager:
 
     def _unsupported_reason(self) -> str:
         if not self.tools_dir:
-            return '当前未配置工具目录（XLVIDEO_TOOLS_DIR），请手动安装 FFmpeg 并加入 PATH'
+            return '当前未配置工具目录，请手动安装 FFmpeg 并加入 PATH'
         if not _is_supported_platform():
             return (
-                f'当前平台/架构不支持自动安装（仅支持 linux-x64），'
+                f'当前平台/架构不支持自动安装（仅支持 linux-x64 / windows-x64），'
                 f'请手动把 ffmpeg 与 ffprobe 放入 {self.tools_dir}'
             )
         return ''
@@ -217,17 +213,34 @@ class ToolsManager:
         with self._lock:
             self._state['progress'] = max(0.0, min(100.0, float(progress)))
 
-    def snapshot(self) -> dict:
-        """返回前端可读的状态快照（只读内存，不执行外部命令）"""
+    def snapshot(self, verbose: bool = False) -> dict:
+        """返回前端可读的状态快照（只读内存，不执行外部命令）
+
+        verbose=False 保持 Web 端原有文案；桌面端传 True 追加实际路径与来源。
+        """
         with self._lock:
             state = dict(self._state)
         state['can_install'] = self.can_install
         state['tools_dir'] = self.tools_dir or ''
+        state['needs_install'] = not self._installed_in_dir()
         status = state['status']
         if status == STATE_READY:
             ffmpeg_ver = _short_version(state['version'])
             ffprobe_ver = _short_version(state.get('ffprobe_version', ''))
             state['message'] = f'FFmpeg 就绪 · ffmpeg {ffmpeg_ver} / ffprobe {ffprobe_ver}'
+            if verbose:
+                source = state.get('resolved_source') or '未知来源'
+                lines = [
+                    state['message'],
+                    f'运行: {state.get("ffmpeg_path") or "ffmpeg"}（{source}）',
+                ]
+                if not state.get('installed_in_dir'):
+                    lines.append(f'当前目录未安装: {self.tools_dir}')
+                if state.get('fell_back'):
+                    lines.append(
+                        f'自定义目录不可用，已回退: {state.get("configured_dir") or ""}'
+                    )
+                state['message'] = '\n'.join(lines)
         elif status == STATE_DOWNLOADING:
             source = f'（{state["source"]}）' if state.get('source') else ''
             state['message'] = f'正在下载 FFmpeg{source}… {state["progress"]:.0f}%'
@@ -239,14 +252,25 @@ class ToolsManager:
             state['message'] = f'FFmpeg 下载失败：{state["error"]}'
         elif status == STATE_MISSING:
             state['message'] = state['error'] or '未检测到 FFmpeg / ffprobe'
+            if verbose:
+                lines = [state['message'], f'当前目录: {self.tools_dir or "未配置"}']
+                if state.get('fell_back'):
+                    lines.append(
+                        f'自定义目录不可用，已回退: {state.get("configured_dir") or ""}'
+                    )
+                state['message'] = '\n'.join(lines)
         else:
             state['message'] = '正在检测 FFmpeg…'
         return state
 
     def detect(self) -> dict:
         """检测 ffmpeg / ffprobe 是否可用（页面加载、手动重新检测、安装完成后调用）"""
-        ffmpeg_ok, version = _probe(resolve_tool('ffmpeg'))
-        ffprobe_ok, ffprobe_version = _probe(resolve_tool('ffprobe'))
+        ffmpeg_path, source, _ = resolve_tool_info('ffmpeg', self.config)
+        ffprobe_path, _, _ = resolve_tool_info('ffprobe', self.config)
+        ffmpeg_ok, version = _probe(ffmpeg_path)
+        ffprobe_ok, ffprobe_version = _probe(ffprobe_path)
+        dir_state = dir_status('ffmpeg', self.config)
+        installed_in_dir = self._installed_in_dir()
 
         with self._lock:
             if self._state['status'] == STATE_DOWNLOADING:
@@ -255,6 +279,14 @@ class ToolsManager:
                 self._state['ffprobe_available'] = ffprobe_ok
                 return self.snapshot()
 
+            common = {
+                'ffmpeg_path': '' if ffmpeg_path == 'ffmpeg' else ffmpeg_path,
+                'ffprobe_path': '' if ffprobe_path == 'ffprobe' else ffprobe_path,
+                'resolved_source': source,
+                'installed_in_dir': installed_in_dir,
+                'configured_dir': dir_state['configured_dir'],
+                'fell_back': dir_state['fell_back'],
+            }
             if ffmpeg_ok and ffprobe_ok:
                 self._state.update(
                     status=STATE_READY,
@@ -264,6 +296,7 @@ class ToolsManager:
                     ffprobe_version=ffprobe_version,
                     error='',
                     progress=100.0,
+                    **common,
                 )
             else:
                 missing = []
@@ -279,6 +312,7 @@ class ToolsManager:
                     ffprobe_version='',
                     error=f'未检测到 {" 和 ".join(missing)}，部分功能不可用',
                     progress=0.0,
+                    **common,
                 )
         return self.snapshot()
 
@@ -296,6 +330,8 @@ class ToolsManager:
             if reason:
                 self._state.update(status=STATE_ERROR, error=reason, progress=0.0)
                 return self.snapshot()
+            # 固定本次下载落点，避免下载中途目录配置变化导致文件分散
+            self._install_dir = self.tools_dir
             # 新一轮下载：重置取消信号，记录本次用户选择的镜像
             self._cancel_event.clear()
             self._current_response = None
@@ -334,15 +370,16 @@ class ToolsManager:
         - 用户显式选择镜像：仅该镜像一个来源，失败即报错，不自动换源（尊重用户选择）。
         - 未选择：三加速地址 → 环境变量自定义镜像 → 官方源，失败逐个切换。
         """
+        asset_url = _current_asset()['url']
         if getattr(self, '_selected_mirror', ''):
             self.logger.info(f'[下载源] 使用用户指定镜像: {self._selected_mirror}')
-            return [self._selected_mirror + '/' + FFMPEG_URL]
+            return [self._selected_mirror + '/' + asset_url]
         candidates = []
         for prefix in ACCELERATOR_PREFIXES:
-            candidates.append(prefix.rstrip('/') + '/' + FFMPEG_URL)
+            candidates.append(prefix.rstrip('/') + '/' + asset_url)
         if self.mirror:
-            candidates.append(self.mirror.rstrip('/') + '/' + FFMPEG_URL)
-        candidates.append(FFMPEG_URL)
+            candidates.append(self.mirror.rstrip('/') + '/' + asset_url)
+        candidates.append(asset_url)
         return candidates
 
     @staticmethod
@@ -410,11 +447,12 @@ class ToolsManager:
             )
 
             phase = 'SHA256 校验'
+            expected = _current_asset()['sha256']
             actual = digest.hexdigest()
-            if actual != FFMPEG_SHA256:
+            if actual != expected:
                 raise RuntimeError(
                     f'下载文件 SHA256 校验失败（实际 {actual[:16]}…，'
-                    f'预期 {FFMPEG_SHA256[:16]}…），已丢弃该文件'
+                    f'预期 {expected[:16]}…），已丢弃该文件'
                 )
             self.logger.info(f'[下载:{source}] 校验通过，总耗时 {time.monotonic() - started:.1f}s')
         except DownloadCancelled:
@@ -467,7 +505,32 @@ class ToolsManager:
         raise RuntimeError(summary[:300])
 
     def _extract_binaries(self, tmp_path: str):
-        """从校验通过的压缩包中提取 ffmpeg / ffprobe 到持久化卷"""
+        """从校验通过的压缩包中提取 ffmpeg / ffprobe 到本次安装目录。"""
+        asset = _current_asset()
+        suffix = asset['suffix']
+        target_dir = self._install_dir or self.tools_dir
+
+        if asset['archive'] == 'zip':
+            with zipfile.ZipFile(tmp_path, 'r') as archive:
+                members = archive.namelist()
+                for tool in ('ffmpeg', 'ffprobe'):
+                    member = next(
+                        (
+                            name for name in members
+                            if name.replace('\\', '/').split('/')[-2:-1] == ['bin']
+                            and os.path.basename(name) == tool + suffix
+                        ),
+                        None,
+                    )
+                    if member is None:
+                        raise RuntimeError(f'压缩包中未找到 {tool}{suffix}，安装中止')
+                    final_path = os.path.join(target_dir, tool + suffix)
+                    temp_path = final_path + '.tmp'
+                    with archive.open(member) as source, open(temp_path, 'wb') as target:
+                        shutil.copyfileobj(source, target)
+                    os.replace(temp_path, final_path)
+            return
+
         with tarfile.open(tmp_path, 'r:xz') as archive:
             members = archive.getmembers()
             for tool in ('ffmpeg', 'ffprobe'):
@@ -484,7 +547,7 @@ class ToolsManager:
                 source = archive.extractfile(member)
                 if source is None:
                     raise RuntimeError(f'读取压缩包中的 {tool} 失败')
-                final_path = os.path.join(self.tools_dir, tool)
+                final_path = os.path.join(target_dir, tool)
                 temp_path = final_path + '.tmp'
                 with source, open(temp_path, 'wb') as target:
                     shutil.copyfileobj(source, target)
@@ -492,10 +555,13 @@ class ToolsManager:
                 os.chmod(final_path, 0o755)
 
     def _do_install(self):
-        """后台执行：多源重试下载 → SHA256 校验 → 标准库解压 → 落盘到持久化卷"""
-        tmp_path = os.path.join(self.tools_dir, '.ffmpeg-download.tmp')
+        """后台执行：多源重试下载 → SHA256 校验 → 标准库解压 → 落盘到安装目录"""
+        target_dir = self._install_dir or self.tools_dir
+        tmp_path = os.path.join(
+            target_dir, '.ffmpeg-download.' + _current_asset()['archive']
+        )
         try:
-            os.makedirs(self.tools_dir, exist_ok=True)
+            os.makedirs(target_dir, exist_ok=True)
             self._set(source='', progress=0.0)
             self._download_with_retry(tmp_path)
             self._set_progress(96.0)

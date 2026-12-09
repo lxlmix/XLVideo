@@ -11,3 +11,6 @@ PyQt6>=6.6.0
 
 # 其他依赖
 requests==2.33.1
+
+# 开发测试（service 层单测）
+pytest>=8.0.0

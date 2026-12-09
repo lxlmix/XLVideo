@@ -21,7 +21,13 @@ import requests
 
 from xlvideo.config import ConfigManager
 from xlvideo.logger import LogManager
-from xlvideo.tools_manager import ACCELERATOR_PREFIXES, build_child_env
+from xlvideo.tool_paths import (
+    build_child_env,
+    dir_status,
+    effective_tool_dir,
+    resolve_tool_info,
+)
+from xlvideo.tools_manager import ACCELERATOR_PREFIXES
 
 GITHUB_RELEASES = 'https://github.com/yt-dlp/yt-dlp/releases'
 LATEST_API = 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest'
@@ -50,12 +56,9 @@ def project_root() -> str:
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def get_ytdlp_dir() -> str:
-    """工具目录：优先 XLVIDEO_TOOLS_DIR，本地回退到项目 tools/。"""
-    configured = os.getenv('XLVIDEO_TOOLS_DIR', '').strip()
-    if configured:
-        return os.path.abspath(configured)
-    return os.path.join(project_root(), 'tools')
+def get_ytdlp_dir(config: Optional[ConfigManager] = None) -> str:
+    """工具目录：自定义目录 > 默认 tools（Docker 环境变量 / 应用同级）。"""
+    return effective_tool_dir('ytdlp', config)
 
 
 def binary_filename() -> str:
@@ -75,26 +78,8 @@ def asset_filename() -> str:
 
 
 def resolve_ytdlp(config: Optional[ConfigManager] = None) -> str:
-    """解析 yt-dlp 可执行文件：工具目录优先，其次配置路径，最后 PATH 裸名。"""
-    tools_dir = get_ytdlp_dir()
-    candidates = [os.path.join(tools_dir, binary_filename())]
-    if os.name != 'nt':
-        candidates.append(os.path.join(tools_dir, 'yt-dlp.exe'))
-    for candidate in candidates:
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-
-    if config is None:
-        try:
-            config = ConfigManager()
-        except Exception:
-            config = None
-    if config is not None:
-        configured = (config.get('ytdlp', 'path', '') or '').strip()
-        if configured and os.path.isfile(configured):
-            return configured
-
-    return 'yt-dlp'
+    """解析 yt-dlp 可执行文件：自定义目录 > 默认 tools > 旧配置 > PATH。"""
+    return resolve_tool_info('ytdlp', config)[0]
 
 
 def _run_version(path: str) -> Tuple[bool, str]:
@@ -150,7 +135,7 @@ class YtDlpManager:
         self.logger = LogManager()
         self._lock = threading.RLock()
         self._check_lock = threading.Lock()
-        self._dir = get_ytdlp_dir()
+        self._dir = get_ytdlp_dir(self.config)
         self._binary = os.path.join(self._dir, binary_filename())
         self._backup = self._binary + '.bak'
         self._version_cache: Tuple[Tuple[str, int], str] = (('', 0), '')
@@ -166,6 +151,19 @@ class YtDlpManager:
             'path': '',
             'last_check': self.config.get_ytdlp_last_check() or '',
         }
+
+    def _sync_paths(self) -> bool:
+        """配置目录变化后同步二进制路径；下载/更新进行中不切换。"""
+        with self._lock:
+            if self._state['status'] in _BUSY_STATES:
+                return False
+            directory = get_ytdlp_dir(self.config)
+            if directory != self._dir:
+                self._dir = directory
+                self._binary = os.path.join(directory, binary_filename())
+                self._backup = self._binary + '.bak'
+                self._version_cache = (('', 0), '')
+            return True
 
     # ==================== 状态 ====================
 
@@ -209,12 +207,13 @@ class YtDlpManager:
             return path, version
         return path, ''
 
-    def snapshot(self) -> dict:
+    def snapshot(self, verbose: bool = False) -> dict:
+        self._sync_paths()
         with self._lock:
             state = dict(self._state)
-        # 首次进入设置页时补一次本机版本，避免只显示「未检测到」；
+        # 非忙碌时刷新本机版本与实际来源，避免只显示「未检测到」；
         # 忙碌状态下跳过，防止读到正在替换的半成品文件。
-        if not state['current_version'] and state['status'] not in _BUSY_STATES:
+        if state['status'] not in _BUSY_STATES:
             path, version = self._current()
             if version:
                 with self._lock:
@@ -222,38 +221,64 @@ class YtDlpManager:
                     self._state['path'] = path
                 state['current_version'] = version
                 state['path'] = path
+            info_path, info_source, _ = resolve_tool_info('ytdlp', self.config)
+            installed = os.path.isfile(self._binary)
+            state['path'] = path or info_path
+            state['source'] = info_source
+            state['installed_in_dir'] = installed
+            state['needs_install'] = not installed
+            dir_state = dir_status('ytdlp', self.config)
+            state['configured_dir'] = dir_state['configured_dir']
+            state['fell_back'] = dir_state['fell_back']
+        else:
+            state.setdefault('installed_in_dir', os.path.isfile(self._binary))
+            state.setdefault('needs_install', not os.path.isfile(self._binary))
         state['can_update'] = self._can_write_dir()
         state['can_rollback'] = os.path.isfile(self._backup)
         state['tools_dir'] = self._dir
         state['binary_path'] = self._binary
         state['auto_check'] = self.config.get_ytdlp_auto_check()
         state['busy'] = state['status'] in _BUSY_STATES
-        state['message'] = self._message(state)
+        state['message'] = self._message(state, verbose)
         return state
 
     @staticmethod
-    def _message(state: dict) -> str:
+    def _message(state: dict, verbose: bool = False) -> str:
         status = state['status']
         current = state.get('current_version') or '未检测到'
         latest = state.get('latest_version') or ''
+        fallback = ''
+        if verbose and state.get('fell_back'):
+            fallback = f'\n自定义目录不可用，已回退: {state.get("configured_dir") or ""}'
         if status == STATE_CHECKING:
-            return '正在检查最新版本…'
+            return '正在检查最新版本…' + fallback
         if status == STATE_UPDATE_AVAILABLE:
-            return f'发现新版本 {latest}（当前 {current}），可更新'
+            return f'发现新版本 {latest}（当前 {current}），可更新' + fallback
         if status == STATE_UP_TO_DATE:
-            return f'已是最新版本（{current}）'
+            return f'已是最新版本（{current}）' + fallback
         if status == STATE_DOWNLOADING:
-            return f'正在下载 yt-dlp {latest or ""}… {state.get("progress", 0):.0f}%'
+            return f'正在下载 yt-dlp {latest or ""}… {state.get("progress", 0):.0f}%' + fallback
         if status == STATE_INSTALLING:
-            return '正在替换文件并校验版本…'
+            return '正在替换文件并校验版本…' + fallback
         if status == STATE_DONE:
-            return f'已更新到 {current}'
+            return f'已更新到 {current}' + fallback
         if status == STATE_ROLLED_BACK:
-            return f'已回滚到 {current}'
+            return f'已回滚到 {current}' + fallback
         if status == STATE_ROLLING_BACK:
-            return '正在回滚到上一版本…'
+            return '正在回滚到上一版本…' + fallback
         if status == STATE_ERROR:
-            return f'更新失败：{state.get("error") or "未知错误"}'
+            return f'更新失败：{state.get("error") or "未知错误"}' + fallback
+        if verbose and status == STATE_IDLE:
+            if current != '未检测到':
+                source = state.get('source') or ''
+                suffix = f'（{source}）' if source else ''
+                lines = [f'yt-dlp 就绪：{current}{suffix}']
+                if state.get('path'):
+                    lines.append(f'运行: {state["path"]}')
+                if not state.get('installed_in_dir'):
+                    lines.append(f'当前目录未安装: {state.get("tools_dir") or ""}')
+                return '\n'.join(lines) + fallback
+            return '未检测到 yt-dlp，点击「下载 yt-dlp」安装到当前目录' + fallback
         return state.get('message') or '尚未检查'
 
     # ==================== 检查更新 ====================
@@ -278,6 +303,7 @@ class YtDlpManager:
 
     def check_async(self) -> dict:
         """后台检查最新版本，立即返回当前快照。"""
+        self._sync_paths()
         if self._is_busy() or self._check_lock.locked():
             return self.snapshot()
         # 同步置为 checking，保证前端拿到快照后立刻开始轮询
@@ -452,23 +478,34 @@ class YtDlpManager:
         raise RuntimeError('所有下载源均失败（' + '；'.join(errors[:3]) + '）')
 
     def update_async(self) -> dict:
+        self._sync_paths()
         if self._is_busy():
             return self.snapshot()
         if not self._can_write_dir():
             self._set(status=STATE_ERROR, error=f'工具目录不可写：{self._dir}')
             return self.snapshot()
+        # 固定本次更新落点，避免后台线程运行期间目录配置变化
+        target_dir = self._dir
+        binary = self._binary
+        backup = self._backup
         # 同步置为 downloading，前端据此启动轮询；实际阶段由后台线程推进
         self._set(
             status=STATE_DOWNLOADING,
             progress=0.0,
             error='',
-            message='正在准备更新…',
+            message='正在准备下载/更新…',
         )
-        threading.Thread(target=self._do_update, daemon=True, name='ytdlp-update').start()
+        threading.Thread(
+            target=self._do_update, args=(target_dir, binary, backup),
+            daemon=True, name='ytdlp-update',
+        ).start()
         return self.snapshot()
 
-    def _do_update(self):
-        tmp_path = self._binary + '.download.tmp'
+    def _do_update(self, target_dir: str = '', binary: str = '', backup: str = ''):
+        target_dir = target_dir or self._dir
+        binary = binary or self._binary
+        backup = backup or self._backup
+        tmp_path = binary + '.download.tmp'
         backed_up = False
         try:
             with self._lock:
@@ -483,7 +520,7 @@ class YtDlpManager:
             asset = asset_filename()
             expected_sha = self._fetch_sums(tag, asset)
             self._set(status=STATE_DOWNLOADING, progress=0.0, error='', latest_version=tag)
-            os.makedirs(self._dir, exist_ok=True)
+            os.makedirs(target_dir, exist_ok=True)
             self._download(tag, asset, expected_sha, tmp_path)
 
             self._set(status=STATE_INSTALLING, progress=92.0)
@@ -492,26 +529,26 @@ class YtDlpManager:
 
             # 先备份旧版，再原子替换；Windows 下旧文件被占用时会在这里失败
             try:
-                if os.path.isfile(self._binary):
-                    if os.path.isfile(self._backup):
-                        os.remove(self._backup)
-                    os.replace(self._binary, self._backup)
+                if os.path.isfile(binary):
+                    if os.path.isfile(backup):
+                        os.remove(backup)
+                    os.replace(binary, backup)
                     backed_up = True
-                os.replace(tmp_path, self._binary)
+                os.replace(tmp_path, binary)
             except PermissionError as exc:
                 raise RuntimeError(
                     'yt-dlp 正在被占用，请等待正在运行的下载任务结束后重试'
                 ) from exc
             if os.name != 'nt':
-                os.chmod(self._binary, 0o755)
+                os.chmod(binary, 0o755)
 
-            ok, version = _run_version(self._binary)
+            ok, version = _run_version(binary)
             if not ok:
                 # 新文件不可执行：恢复备份，避免把可用版本弄丢
-                if os.path.isfile(self._backup):
-                    os.replace(self._backup, self._binary)
-                elif os.path.isfile(self._binary):
-                    os.remove(self._binary)
+                if os.path.isfile(backup):
+                    os.replace(backup, binary)
+                elif os.path.isfile(binary):
+                    os.remove(binary)
                 raise RuntimeError('新版本自检失败，已恢复原版本')
 
             self._version_cache = (('', 0), '')
@@ -523,14 +560,14 @@ class YtDlpManager:
                 progress=100.0,
                 error='',
                 source='',
-                path=self._binary,
+                path=binary,
             )
-            self.logger.info(f'[yt-dlp] 已更新到 {version}（{self._binary}）')
+            self.logger.info(f'[yt-dlp] 已更新到 {version}（{binary}）')
         except Exception as exc:
             # 备份成功但替换失败时，把旧版放回去，避免工具目录里没有可执行文件
-            if backed_up and not os.path.isfile(self._binary) and os.path.isfile(self._backup):
+            if backed_up and not os.path.isfile(binary) and os.path.isfile(backup):
                 try:
-                    os.replace(self._backup, self._binary)
+                    os.replace(backup, binary)
                     self.logger.warning('[yt-dlp] 替换失败，已恢复备份版本')
                 except OSError:
                     pass
@@ -551,33 +588,41 @@ class YtDlpManager:
     # ==================== 回滚 ====================
 
     def rollback_async(self) -> dict:
+        self._sync_paths()
         if self._is_busy():
             return self.snapshot()
         if not os.path.isfile(self._backup):
             self._set(status=STATE_ERROR, error='没有可回滚的备份')
             return self.snapshot()
+        binary = self._binary
+        backup = self._backup
         self._set(status=STATE_ROLLING_BACK, error='', progress=0.0)
-        threading.Thread(target=self._do_rollback, daemon=True, name='ytdlp-rollback').start()
+        threading.Thread(
+            target=self._do_rollback, args=(binary, backup),
+            daemon=True, name='ytdlp-rollback',
+        ).start()
         return self.snapshot()
 
-    def _do_rollback(self):
-        bad_path = self._binary + '.rollback.tmp'
+    def _do_rollback(self, binary: str = '', backup: str = ''):
+        binary = binary or self._binary
+        backup = backup or self._backup
+        bad_path = binary + '.rollback.tmp'
         try:
             self._set(status=STATE_ROLLING_BACK, error='', progress=0.0)
             try:
-                os.replace(self._binary, bad_path)
-                os.replace(self._backup, self._binary)
+                os.replace(binary, bad_path)
+                os.replace(backup, binary)
             except PermissionError as exc:
                 raise RuntimeError(
                     'yt-dlp 正在被占用，请等待正在运行的下载任务结束后重试'
                 ) from exc
-            ok, version = _run_version(self._binary)
+            ok, version = _run_version(binary)
             if not ok:
-                os.replace(self._binary, self._backup)
-                os.replace(bad_path, self._binary)
+                os.replace(binary, backup)
+                os.replace(bad_path, binary)
                 raise RuntimeError('回滚后的文件自检失败，已恢复回滚前状态')
             # 把回滚掉的版本留作备份，允许再次前滚
-            os.replace(bad_path, self._backup)
+            os.replace(bad_path, backup)
             with self._lock:
                 latest = self._state.get('latest_version') or ''
             self._version_cache = (('', 0), '')
@@ -586,7 +631,7 @@ class YtDlpManager:
                 current_version=version,
                 update_available=bool(latest and version != latest),
                 progress=100.0,
-                path=self._binary,
+                path=binary,
                 source='',
                 error='',
             )

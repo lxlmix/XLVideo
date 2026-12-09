@@ -2,12 +2,13 @@ import sys
 import os
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QLineEdit, QPushButton, QProgressBar, QTableWidget,
-    QTableWidgetItem, QHeaderView, QMessageBox, QFileDialog,
-    QTabWidget, QTextEdit, QSpinBox, QDoubleSpinBox, QGroupBox, QFormLayout, QCheckBox
+    QLabel, QLineEdit, QPushButton, QProgressBar,
+    QMessageBox, QFileDialog,
+    QSpinBox, QDoubleSpinBox, QGroupBox, QFormLayout, QCheckBox,
+    QScrollArea, QSizePolicy, QStackedWidget, QDialog, QFrame, QToolButton, QSlider,
 )
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
-from PyQt6.QtGui import QFont
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject, QUrl, QSize, QRectF
+from PyQt6.QtGui import QFont, QDesktopServices, QFontMetrics, QPainter, QPixmap, QIcon, QColor, QPen
 import json
 from datetime import datetime
 from threading import Thread
@@ -15,8 +16,12 @@ from threading import Thread
 from xlvideo.config import ConfigManager
 from xlvideo.logger import LogManager
 from xlvideo.task_manager import TaskManager
+from xlvideo.clip import ClipTaskManager
 from xlvideo.engine import DownloadStatus
 from xlvideo.ytdlp_manager import YtDlpManager
+from xlvideo.tools_manager import ToolsManager
+from xlvideo.nm3u8_manager import Nm3u8Manager
+from desktop_tabs import DesktopTabsMixin
 
 class WebhookSignalEmitter(QObject):
     """用于在线程间发送信号的辅助类"""
@@ -171,7 +176,87 @@ class WebhookServer:
             self.thread.join(timeout=2)
         self.logger.info("Webhook 服务器已停止（随进程退出）")
 
-class MainWindow(QMainWindow):
+
+class NewTaskDialog(QDialog):
+    """新建任务弹窗：复用原主页表单的全部 5 个字段，不丢跳过参数能力。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("新建下载任务")
+        self.setMinimumWidth(480)
+        self.setModal(True)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(14)
+
+        form = QFormLayout()
+        form.setSpacing(12)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        self.url_input = QLineEdit()
+        self.url_input.setPlaceholderText("请输入视频链接...")
+        self.url_input.setMinimumHeight(38)
+        form.addRow("视频链接:", self.url_input)
+
+        self.name_input = QLineEdit()
+        self.name_input.setPlaceholderText("可选，留空则自动识别")
+        self.name_input.setMinimumHeight(38)
+        form.addRow("视频名称:", self.name_input)
+
+        self.skip_start_input = QDoubleSpinBox()
+        self.skip_start_input.setRange(0, 86400)
+        self.skip_start_input.setDecimals(1)
+        self.skip_start_input.setSuffix(" 秒")
+        self.skip_start_input.setToolTip("不传输开头的这些秒数；m3u8 按分片边界切割")
+        self.skip_start_input.setFixedWidth(130)
+
+        self.skip_end_input = QDoubleSpinBox()
+        self.skip_end_input.setRange(0, 86400)
+        self.skip_end_input.setDecimals(1)
+        self.skip_end_input.setSuffix(" 秒")
+        self.skip_end_input.setToolTip("不传输结尾的这些秒数；直播流不支持分段下载")
+        self.skip_end_input.setFixedWidth(130)
+
+        skip_row = QHBoxLayout()
+        skip_row.setSpacing(8)
+        skip_row.addWidget(QLabel("跳过开头:"))
+        skip_row.addWidget(self.skip_start_input)
+        skip_row.addWidget(QLabel("跳过结尾:"))
+        skip_row.addWidget(self.skip_end_input)
+        skip_row.addStretch()
+        form.addRow("", skip_row)
+
+        self.exact_cut_checkbox = QCheckBox("精确切点（重编码，较慢）")
+        self.exact_cut_checkbox.setToolTip("仅对 yt-dlp 通道生效；默认按关键帧对齐，切点可能有偏差")
+        form.addRow("", self.exact_cut_checkbox)
+
+        layout.addLayout(form)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        ok_btn = QPushButton("添加任务")
+        ok_btn.clicked.connect(self.accept)
+        ok_btn.setDefault(True)
+        cancel_btn = QPushButton("取消")
+        cancel_btn.setObjectName("secondary")
+        cancel_btn.clicked.connect(self.reject)
+        buttons.addWidget(ok_btn)
+        buttons.addWidget(cancel_btn)
+        layout.addLayout(buttons)
+
+    def values(self):
+        """返回表单值，供 MainWindow.add_download_task 复用同一解析路径。"""
+        return {
+            'url': self.url_input.text().strip(),
+            'custom_name': self.name_input.text().strip(),
+            'skip_start': self.skip_start_input.value(),
+            'skip_end': self.skip_end_input.value(),
+            'exact_cut': self.exact_cut_checkbox.isChecked(),
+        }
+
+
+class MainWindow(DesktopTabsMixin, QMainWindow):
     """主窗口类"""
     
     def __init__(self):
@@ -181,9 +266,15 @@ class MainWindow(QMainWindow):
         self.config = ConfigManager()
         self.logger = LogManager()
         self.task_manager = TaskManager()
+        self.clip_manager = ClipTaskManager()
+        self.tools_manager = ToolsManager()
+        self.tools_manager.detect()
         self.ytdlp_manager = YtDlpManager()
+        self.nm3u8_manager = Nm3u8Manager()
         self.ytdlp_timer = QTimer(self)
         self.ytdlp_timer.timeout.connect(self.refresh_ytdlp_status)
+        self.nm3u8_timer = QTimer(self)
+        self.nm3u8_timer.timeout.connect(self.refresh_nm3u8_status)
 
         # 创建信号发射器
         self.signal_emitter = WebhookSignalEmitter()
@@ -229,312 +320,457 @@ class MainWindow(QMainWindow):
             self.logger.error(f"✗ 添加下载任务失败: {str(e)}")
     
     def init_ui(self):
-        """初始化用户界面"""
+        """初始化用户界面：左侧导航 + 右侧 QStackedWidget"""
         self.setWindowTitle('XLVideo - 视频下载器')
-        self.setGeometry(500, 200, 800, 600)
-        
-        # 设置现代白色渐变风格
+        app_icon = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app.ico')
+        if os.path.isfile(app_icon):
+            self.setWindowIcon(QIcon(app_icon))
+        self.setGeometry(270, 190, 900, 600)
+        self.setMinimumSize(900, 600)
+
         self.set_mac_style()
-        
-        # 创建中心部件
+
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
-        
-        # 主布局 - 减小边距和间距
-        main_layout = QVBoxLayout(central_widget)
-        main_layout.setSpacing(12)
-        main_layout.setContentsMargins(16, 16, 16, 16)
-        
-        # 创建标签页
-        tab_widget = QTabWidget()
-        tab_widget.setStyleSheet(self.get_tab_style())
-        
-        # 主页标签
-        home_tab = self.create_home_tab()
-        tab_widget.addTab(home_tab, "主页")
-        
-        # 设置标签
-        settings_tab = self.create_settings_tab()
-        tab_widget.addTab(settings_tab, "设置")
-        
-        main_layout.addWidget(tab_widget)
+
+        main_layout = QHBoxLayout(central_widget)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
+
+        # 左侧导航栏
+        sidebar = QFrame()
+        sidebar.setObjectName('sidebar')
+        sidebar.setFixedWidth(80)
+        sidebar.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+        sidebar_layout = QVBoxLayout(sidebar)
+        sidebar_layout.setContentsMargins(6, 12, 6, 12)
+        sidebar_layout.setSpacing(4)
+
+        nav_items = [
+            ('⬇', '下载任务'),
+            ('≡', '批量下载'),
+            ('✂', '视频剪辑'),
+            ('✎', '批量重命名'),
+        ]
+
+        def add_nav(index: int, icon: str, text: str):
+            btn = QToolButton()
+            btn.setObjectName('navButton')
+            btn.setIcon(self._make_nav_icon(icon))
+            btn.setIconSize(QSize(24, 24))
+            btn.setText(text)
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            btn.setCheckable(True)
+            btn.setFixedHeight(72)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            btn.clicked.connect(lambda checked=False, i=index: self.switch_page(i))
+            sidebar_layout.addWidget(btn)
+            self.sidebar_buttons.append(btn)
+
+        self.sidebar_buttons = []
+        for index, (icon, text) in enumerate(nav_items):
+            add_nav(index, icon, text)
+        # 设置固定在左下角，仍是第 5 页（索引 4）
+        sidebar_layout.addStretch(1)
+        add_nav(4, '⚙', '设置')
+        main_layout.addWidget(sidebar)
+
+        # 右侧页面栈
+        self.page_stack = QStackedWidget()
+        self.page_stack.setObjectName('pageStack')
+        self.page_stack.addWidget(self.create_home_tab())
+        self.page_stack.addWidget(self._scroll_wrap(self.create_batch_download_tab()))
+        self.page_stack.addWidget(self._scroll_wrap(self.create_clip_tab()))
+        self.page_stack.addWidget(self._scroll_wrap(self.create_rename_tab()))
+        self.page_stack.addWidget(self.create_settings_tab())
+        main_layout.addWidget(self.page_stack, 1)
+
+        self.switch_page(0)
+        self._compact_inputs()
+        self._compact_buttons()
+
+    @staticmethod
+    def _make_concurrency_icon() -> QPixmap:
+        """绘制设置项的并发图标：方框 + 三条进度线"""
+        pixmap = QPixmap(32, 32)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        pen = QPen(QColor('#6b7785'))
+        pen.setWidth(2)
+        painter.setPen(pen)
+        painter.setBrush(Qt.GlobalColor.transparent)
+        painter.drawRoundedRect(QRectF(6, 7, 20, 18), 3, 3)
+        pen.setWidth(2)
+        painter.setPen(pen)
+        painter.drawLine(10, 13, 17, 13)
+        painter.drawLine(10, 17, 15, 17)
+        painter.drawLine(10, 21, 19, 21)
+        painter.end()
+        return pixmap
+
+    def _make_concurrency_row(self) -> QWidget:
+        """最大任务数设置行：图标 + 标题/副标题 + 数值 + 横向滑块"""
+        row = QWidget()
+        row.setMinimumHeight(52)
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        icon_label = QLabel()
+        icon_label.setPixmap(self._make_concurrency_icon())
+        icon_label.setFixedSize(32, 32)
+        layout.addWidget(icon_label)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(2)
+        title = QLabel('最大任务数')
+        title.setObjectName('settingTitle')
+        subtitle = QLabel('最多能同时进行的任务数量')
+        subtitle.setObjectName('settingSubtitle')
+        text_col.addWidget(title)
+        text_col.addWidget(subtitle)
+        layout.addLayout(text_col, 1)
+
+        value_label = QLabel(str(self.config.get_max_concurrent_tasks()))
+        value_label.setObjectName('settingValue')
+        value_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        value_label.setFixedWidth(24)
+        layout.addWidget(value_label)
+
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(1, 10)
+        slider.setSingleStep(1)
+        slider.setPageStep(1)
+        slider.setValue(self.config.get_max_concurrent_tasks())
+        slider.setFixedWidth(240)
+        slider.valueChanged.connect(lambda v: value_label.setText(str(v)))
+        self.max_concurrent_slider = slider
+        layout.addWidget(slider)
+        return row
+
+    @staticmethod
+    def _make_nav_icon(char: str) -> QIcon:
+        """把 Unicode 符号绘制成 32px 图标，避免小字号符号看不清"""
+        pixmap = QPixmap(32, 32)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        font = QFont('Segoe UI Symbol', 20)
+        painter.setFont(font)
+        painter.setPen(QColor('#6b7785'))
+        painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, char)
+        painter.end()
+        return QIcon(pixmap)
+
+    def switch_page(self, index: int):
+        """切换侧栏页面，同步导航选中态"""
+        if index < 0 or index >= self.page_stack.count():
+            return
+        self.page_stack.setCurrentIndex(index)
+        for i, btn in enumerate(self.sidebar_buttons):
+            btn.setChecked(i == index)
+
     
     def set_mac_style(self):
-        """设置现代白色渐变风格样式"""
+        """浅灰白底 + 克制蓝灰强调色的统一风格"""
         self.setStyleSheet("""
             QMainWindow {
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 0, y2: 1,
-                    stop: 0 #ffffff,
-                    stop: 1 #f8f9fa
-                );
+                background-color: #f4f6f9;
             }
             QWidget {
+                background-color: #f4f6f9;
+                color: #2b3440;
+                font-size: 12px;
+            }
+            QScrollArea QWidget#qt_scrollarea_viewport {
+                background-color: #f4f6f9;
+            }
+            QFrame#sidebar {
                 background-color: #ffffff;
-                color: #2c3e50;
+                border-right: 1px solid #e4e8ee;
+            }
+            QToolButton#navButton {
+                background-color: transparent;
+                border: none;
+                border-left: 3px solid transparent;
+                border-radius: 6px;
+                color: #6b7785;
+                font-size: 12px;
+                font-weight: 500;
+                padding: 6px 2px;
+                text-align: center;
+            }
+            QToolButton#navButton::menu-indicator {
+                image: none;
+            }
+            QToolButton#navButton:hover {
+                background-color: #f0f3f8;
+                color: #35496b;
+            }
+            QToolButton#navButton:checked {
+                background-color: #eef2f9;
+                border-left: 3px solid #3f5c8c;
+                color: #3f5c8c;
+                font-weight: 700;
             }
             QLabel {
-                color: #2c3e50;
-                font-size: 14px;
-                font-weight: 500;
+                color: #2b3440;
+                background: transparent;
             }
-            QLineEdit {
-                padding: 12px 16px;
-                border: 2px solid #e9ecef;
-                border-radius: 12px;
-                background-color: #ffffff;
-                font-size: 14px;
-                selection-background-color: #667eea;
-                selection-color: white;
+            QLabel#toolbarTitle {
+                font-size: 15px;
+                font-weight: 700;
+                color: #2b3440;
             }
-            QLineEdit:focus {
-                border: 2px solid #667eea;
-                background-color: #fafbff;
+            QLabel#statsLabel {
+                font-size: 12px;
+                color: #7a8794;
             }
-            QLineEdit:hover {
-                border: 2px solid #dee2e6;
-            }
-            QPushButton {
-                padding: 12px 24px;
-                border: none;
-                border-radius: 12px;
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 1,
-                    stop: 0 #667eea,
-                    stop: 1 #764ba2
-                );
-                color: white;
-                font-size: 14px;
-                font-weight: 600;
-            }
-            QPushButton:hover {
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 1,
-                    stop: 0 #764ba2,
-                    stop: 1 #667eea
-                );
-            }
-            QPushButton:pressed {
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 1,
-                    stop: 0 #5568d3,
-                    stop: 1 #6a3f91
-                );
-            }
-            QPushButton#secondary {
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 1,
-                    stop: 0 #e6f4ff,
-                    stop: 1 #b3d8ff
-                );
-                color: #495057;
-                border: 1px solid #dee2e6;
-            }
-            QPushButton#secondary:hover {
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 1,
-                    stop: 0 #e6f4ff,
-                    stop: 1 #b3d8ff
-                );
-            }
-            QPushButton#danger {
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 1,
-                    stop: 0 #e6f4ff,
-                    stop: 1 #b3d8ff
-                );
-                color: white;
-                border: 1px solid #dee2e6;
-            }
-            QPushButton#danger:hover {
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 1,
-                    stop: 0 #e6f4ff,
-                    stop: 1 #b3d8ff
-                );
-            }
-            QPushButton#success {
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 1,
-                    stop: 0 #51cf66,
-                    stop: 1 #40c057
-                );
-                color: white;
-            }
-            QPushButton#success:hover {
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 1,
-                    stop: 0 #40c057,
-                    stop: 1 #51cf66
-                );
-            }
-            QTableWidget {
-                border: 2px solid #e9ecef;
-                border-radius: 16px;
-                background-color: #ffffff;
-                gridline-color: #f1f3f5;
-                selection-background-color: #e7f5ff;
-                alternate-background-color: #f8f9fa;
-            }
-            QTableWidget::item {
-                padding: 12px 8px;
-                border-bottom: 1px solid #f1f3f5;
-            }
-            QTableWidget::item:selected {
-                background-color: #e7f5ff;
-                color: #2c3e50;
-            }
-            QHeaderView::section {
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 0, y2: 1,
-                    stop: 0 #f8f9fa,
-                    stop: 1 #f1f3f5
-                );
-                padding: 14px 10px;
-                border: none;
-                border-bottom: 2px solid #e9ecef;
-                border-right: 1px solid #f1f3f5;
-                font-weight: 600;
-                color: #495057;
+            QLabel#taskName {
                 font-size: 13px;
+                font-weight: 600;
+                color: #2b3440;
             }
-            QHeaderView::section:first {
-                border-top-left-radius: 14px;
+            QLabel#taskMeta {
+                font-size: 11px;
+                color: #7a8794;
             }
-            QHeaderView::section:last {
-                border-top-right-radius: 14px;
+            QLabel#statusBadge {
+                border-radius: 4px;
+                padding: 2px 8px;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            QLabel#emptyTitle {
+                font-size: 16px;
+                font-weight: 600;
+                color: #5a6675;
+            }
+            QLabel#emptyHint {
+                font-size: 12px;
+                color: #98a2ae;
+            }
+            QLabel#settingTitle {
+                font-size: 13px;
+                font-weight: 600;
+                color: #2b3440;
+            }
+            QLabel#settingSubtitle {
+                font-size: 11px;
+                color: #98a2ae;
+            }
+            QLabel#settingValue {
+                font-size: 13px;
+                font-weight: 600;
+                color: #3f5c8c;
+            }
+            QLabel#depVersion {
+                font-size: 13px;
+                font-weight: 600;
+                color: #2b3440;
+            }
+            QLabel#depStatus {
+                font-size: 12px;
+                color: #7a8794;
+            }
+            QFrame#taskCard {
+                background-color: #ffffff;
+                border: 1px solid #e4e8ee;
+                border-radius: 10px;
+            }
+            QFrame#taskCard:hover {
+                border: 1px solid #c9d4e4;
+            }
+            QFrame#toolbar {
+                background-color: #ffffff;
+                border: 1px solid #e4e8ee;
+                border-radius: 10px;
+            }
+            QFrame#emptyState {
+                background-color: transparent;
+                border: none;
             }
             QProgressBar {
                 border: none;
-                border-radius: 10px;
-                background-color: #e9ecef;
+                border-radius: 5px;
+                background-color: #eceff4;
+                height: 10px;
                 text-align: center;
-                height: 24px;
-                font-size: 12px;
-                font-weight: 600;
-                color: #495057;
+                font-size: 10px;
+                color: #5a6675;
             }
             QProgressBar::chunk {
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 0,
-                    stop: 0 #667eea,
-                    stop: 1 #764ba2
-                );
-                border-radius: 10px;
+                background-color: #5b7fb0;
+                border-radius: 5px;
             }
-            QTabWidget::pane {
-                border: 2px solid #e9ecef;
-                border-radius: 16px;
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 0, y2: 1,
-                    stop: 0 #ffffff,
-                    stop: 1 #fafbfc
-                );
+            QProgressBar#cardProgress {
+                height: 6px;
             }
-            QTabBar::tab {
-                padding: 14px 28px;
-                border: 2px solid transparent;
-                border-bottom: none;
-                border-top-left-radius: 14px;
-                border-top-right-radius: 14px;
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 0, y2: 1,
-                    stop: 0 #f8f9fa,
-                    stop: 1 #e9ecef
-                );
-                color: #6c757d;
+            QProgressBar#cardProgress::chunk {
+                background-color: #5b7fb0;
+                border-radius: 3px;
+            }
+            QPushButton {
+                padding: 5px 14px;
+                border: 1px solid #3f5c8c;
+                border-radius: 6px;
+                background-color: #3f5c8c;
+                color: #ffffff;
+                font-size: 12px;
                 font-weight: 600;
-                font-size: 14px;
-                margin-right: 4px;
             }
-            QTabBar::tab:selected {
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 0, y2: 1,
-                    stop: 0 #ffffff,
-                    stop: 1 #f8f9fa
-                );
-                border: 2px solid #e9ecef;
-                border-bottom: 2px solid #ffffff;
-                color: #667eea;
+            QPushButton:hover {
+                background-color: #4d6d9f;
+                border-color: #4d6d9f;
             }
-            QTabBar::tab:hover:!selected {
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 0, y2: 1,
-                    stop: 0 #e9ecef,
-                    stop: 1 #dee2e6
-                );
-                color: #495057;
+            QPushButton:pressed {
+                background-color: #354e78;
+            }
+            QPushButton#secondary {
+                background-color: #ffffff;
+                border: 1px solid #dce2ea;
+                color: #4a5563;
+            }
+            QPushButton#secondary:hover {
+                background-color: #f4f7fb;
+                border-color: #c9d4e4;
+            }
+            QPushButton#danger {
+                background-color: #ffffff;
+                border: 1px solid #e8c4c2;
+                color: #c0524e;
+            }
+            QPushButton#danger:hover {
+                background-color: #fdf2f1;
+            }
+            QPushButton#success {
+                background-color: #2e9e6b;
+                border-color: #2e9e6b;
+                color: #ffffff;
+            }
+            QPushButton#success:hover {
+                background-color: #35ad77;
+            }
+            QPushButton#cardBtn {
+                padding: 2px 8px;
+                border: 1px solid #dce2ea;
+                border-radius: 4px;
+                background-color: #ffffff;
+                color: #5a6675;
+                font-size: 11px;
+                font-weight: 500;
+                min-height: 18px;
+            }
+            QPushButton#cardBtn:hover {
+                background-color: #eef2f9;
+                color: #3f5c8c;
+                border-color: #c9d4e4;
+            }
+            QTableWidget {
+                border: 1px solid #e4e8ee;
+                border-radius: 8px;
+                background-color: #ffffff;
+                gridline-color: #eef1f5;
+                selection-background-color: #eef2f9;
+            }
+            QTableWidget::item {
+                padding: 6px 8px;
+                border-bottom: 1px solid #f0f2f5;
+            }
+            QTableWidget::item:selected {
+                background-color: #eef2f9;
+                color: #2b3440;
+            }
+            QHeaderView::section {
+                background-color: #f7f9fc;
+                padding: 8px;
+                border: none;
+                border-bottom: 1px solid #e4e8ee;
+                color: #5a6675;
+                font-weight: 600;
+                font-size: 12px;
             }
             QGroupBox {
-                border: 2px solid #e9ecef;
-                border-radius: 16px;
-                margin-top: 16px;
-                padding-top: 20px;
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 0, y2: 1,
-                    stop: 0 #ffffff,
-                    stop: 1 #fafbfc
-                );
+                border: 1px solid #e4e8ee;
+                border-radius: 8px;
+                margin-top: 12px;
+                padding-top: 14px;
+                background-color: #ffffff;
                 font-weight: 600;
-                font-size: 15px;
-                color: #495057;
+                font-size: 12px;
+                color: #3b4756;
             }
             QGroupBox::title {
                 subcontrol-origin: margin;
                 subcontrol-position: top left;
-                left: 20px;
-                padding: 0 10px;
+                left: 10px;
+                padding: 0 6px;
                 background-color: transparent;
-                color: #667eea;
+                color: #3f5c8c;
             }
-            QSpinBox {
-                padding: 10px 12px;
-                border: 2px solid #e9ecef;
-                border-radius: 10px;
+            QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QTextEdit {
                 background-color: #ffffff;
-                font-size: 14px;
-                min-width: 80px;
+                border: 1px solid #dce2ea;
+                border-radius: 6px;
+                padding: 4px 8px;
+                font-size: 12px;
+                color: #2b3440;
+                selection-background-color: #5b7fb0;
+                selection-color: #ffffff;
             }
-            QSpinBox:focus {
-                border: 2px solid #667eea;
+            QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus,
+            QComboBox:focus, QTextEdit:focus {
+                border: 1px solid #5b7fb0;
             }
-            QSpinBox::up-button, QSpinBox::down-button {
+            QSpinBox::up-button, QSpinBox::down-button,
+            QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
                 border: none;
                 background-color: transparent;
-                width: 20px;
+                width: 16px;
             }
-            QTextEdit {
-                border: 2px solid #e9ecef;
-                border-radius: 12px;
+            QCheckBox {
+                font-size: 12px;
+                color: #3b4756;
+                background: transparent;
+            }
+            QSlider::groove:horizontal {
+                border: none;
+                height: 5px;
+                border-radius: 3px;
+                background-color: #e4e8ee;
+            }
+            QSlider::sub-page:horizontal {
+                background-color: #3f5c8c;
+                border-radius: 3px;
+            }
+            QSlider::handle:horizontal {
+                width: 16px;
+                height: 16px;
+                margin: -6px 0;
+                border-radius: 8px;
                 background-color: #ffffff;
-                padding: 12px;
-                font-size: 13px;
+                border: 2px solid #3f5c8c;
             }
-            QTextEdit:focus {
-                border: 2px solid #667eea;
+            QSlider::handle:horizontal:hover {
+                border-color: #4d6d9f;
+                background-color: #f4f7fb;
+            }
+            QScrollArea {
+                background: transparent;
+                border: none;
             }
             QScrollBar:vertical {
                 border: none;
-                background-color: #f8f9fa;
-                width: 12px;
-                border-radius: 6px;
-                margin: 0px;
+                background-color: #f4f6f9;
+                width: 10px;
+                border-radius: 5px;
             }
             QScrollBar::handle:vertical {
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 0,
-                    stop: 0 #667eea,
-                    stop: 1 #764ba2
-                );
-                border-radius: 6px;
+                background-color: #cdd6e2;
+                border-radius: 5px;
                 min-height: 30px;
             }
             QScrollBar::handle:vertical:hover {
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 0,
-                    stop: 0 #764ba2,
-                    stop: 1 #667eea
-                );
+                background-color: #b6c2d2;
             }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
                 height: 0px;
@@ -544,26 +780,14 @@ class MainWindow(QMainWindow):
             }
             QScrollBar:horizontal {
                 border: none;
-                background-color: #f8f9fa;
-                height: 12px;
-                border-radius: 6px;
-                margin: 0px;
+                background-color: #f4f6f9;
+                height: 10px;
+                border-radius: 5px;
             }
             QScrollBar::handle:horizontal {
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 0, y2: 1,
-                    stop: 0 #667eea,
-                    stop: 1 #764ba2
-                );
-                border-radius: 6px;
+                background-color: #cdd6e2;
+                border-radius: 5px;
                 min-width: 30px;
-            }
-            QScrollBar::handle:horizontal:hover {
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 0, y2: 1,
-                    stop: 0 #764ba2,
-                    stop: 1 #667eea
-                );
             }
             QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
                 width: 0px;
@@ -571,138 +795,240 @@ class MainWindow(QMainWindow):
             QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
                 background: none;
             }
+            QTabWidget::pane {
+                border: 1px solid #e4e8ee;
+                border-radius: 8px;
+                background-color: #ffffff;
+            }
+            QTabBar::tab {
+                padding: 6px 14px;
+                border: 1px solid transparent;
+                background-color: #f4f6f9;
+                color: #6b7785;
+                font-size: 12px;
+            }
+            QTabBar::tab:selected {
+                background-color: #ffffff;
+                border-color: #e4e8ee;
+                color: #3f5c8c;
+            }
+            QDialog {
+                background-color: #f7f9fc;
+            }
         """)
-    
+
     def get_tab_style(self):
         """获取标签页样式"""
         return """
             QTabWidget::pane {
                 border: none;
                 background-color: transparent;
+                margin-top: 8px;
             }
         """
     
     def create_home_tab(self) -> QWidget:
-        """创建主页标签"""
+        """主页：顶部工具条 + 卡片任务列表 + 空状态"""
         home_widget = QWidget()
         layout = QVBoxLayout(home_widget)
+        layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(12)
-        layout.setContentsMargins(12, 12, 12, 12)
-        
-        # 输入区域
-        input_group = QGroupBox("添加下载任务")
-        input_layout = QFormLayout(input_group)
-        input_layout.setSpacing(12)
-        input_layout.setContentsMargins(16, 20, 16, 16)
-        input_layout.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-        
-        # 设置标签样式
-        input_layout.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        
-        # 视频链接输入
-        self.url_input = QLineEdit()
-        self.url_input.setPlaceholderText("请输入视频链接...")
-        self.url_input.setMinimumHeight(44)
-        input_layout.addRow("视频链接:", self.url_input)
-        
-        # 自定义名称输入
-        self.name_input = QLineEdit()
-        self.name_input.setPlaceholderText("可选，留空则自动识别")
-        self.name_input.setMinimumHeight(44)
-        input_layout.addRow("视频名称:", self.name_input)
 
-        # 分段下载参数（传输层跳过首尾片段）
-        self.skip_start_input = QDoubleSpinBox()
-        self.skip_start_input.setRange(0, 86400)
-        self.skip_start_input.setDecimals(1)
-        self.skip_start_input.setSuffix(" 秒")
-        self.skip_start_input.setToolTip("不传输开头的这些秒数；m3u8 按分片边界切割")
-        self.skip_start_input.setMinimumHeight(44)
-        input_layout.addRow("跳过开头:", self.skip_start_input)
+        # ---- 工具条 ----
+        toolbar = QFrame()
+        toolbar.setObjectName('toolbar')
+        toolbar.setFixedHeight(60)
+        bar_layout = QHBoxLayout(toolbar)
+        bar_layout.setContentsMargins(16, 0, 12, 0)
+        bar_layout.setSpacing(12)
 
-        self.skip_end_input = QDoubleSpinBox()
-        self.skip_end_input.setRange(0, 86400)
-        self.skip_end_input.setDecimals(1)
-        self.skip_end_input.setSuffix(" 秒")
-        self.skip_end_input.setToolTip("不传输结尾的这些秒数；直播流不支持分段下载")
-        self.skip_end_input.setMinimumHeight(44)
-        input_layout.addRow("跳过结尾:", self.skip_end_input)
+        title = QLabel('下载任务')
+        title.setObjectName('toolbarTitle')
+        bar_layout.addWidget(title)
 
-        self.exact_cut_checkbox = QCheckBox("精确切点（强制关键帧，重编码，较慢）")
-        self.exact_cut_checkbox.setToolTip("仅对 yt-dlp 通道生效；默认按关键帧对齐，切点可能有偏差")
-        input_layout.addRow("", self.exact_cut_checkbox)
+        self.stats_label = QLabel('共 0 项 · 下载中 0 · 已完成 0')
+        self.stats_label.setObjectName('statsLabel')
+        bar_layout.addWidget(self.stats_label)
+        bar_layout.addStretch(1)
 
-        # 提交按钮和清空按钮
-        btn_layout = QHBoxLayout()
-        btn_layout.setSpacing(12)
-        submit_btn = QPushButton("添加任务")
-        submit_btn.setMinimumHeight(44)
-        submit_btn.clicked.connect(self.add_download_task)
+        new_btn = QPushButton('新建任务')
+        new_btn.clicked.connect(self.show_new_task_dialog)
+        bar_layout.addWidget(new_btn)
 
-        clear_completed_btn = QPushButton("清空已完成")
-        clear_completed_btn.setObjectName("secondary")
-        clear_completed_btn.setMinimumHeight(44)
-        clear_completed_btn.clicked.connect(self.clear_completed_tasks)
+        clear_btn = QPushButton('清空已完成')
+        clear_btn.setObjectName('secondary')
+        clear_btn.clicked.connect(self.clear_completed_tasks)
+        bar_layout.addWidget(clear_btn)
 
-        btn_layout.addWidget(submit_btn)
-        btn_layout.addWidget(clear_completed_btn)
-        btn_layout.addStretch()
-        input_layout.addRow("", btn_layout)
-        
-        layout.addWidget(input_group)
-        
-        # 任务列表
-        list_group = QGroupBox("下载列表")
-        list_layout = QVBoxLayout(list_group)
-        list_layout.setContentsMargins(12, 16, 12, 12)
-        
-        self.task_table = QTableWidget()
-        self.task_table.setColumnCount(7)
-        self.task_table.setHorizontalHeaderLabels([
-            "序号", "视频名称", "链接", "进度", "状态", "类型", "操作"
-        ])
-        # 设置列宽调整模式：混合模式，部分列自适应拉伸
-        header = self.task_table.horizontalHeader()
-        # 关键列固定宽度，其他列自适应
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)      # 序号 - 固定
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)   # 视频名称 - 拉伸
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)   # 链接 - 拉伸
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)     # 进度 - 固定
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)     # 状态 - 固定
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)     # 类型 - 固定
-        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)     # 操作 - 固定
-        header.setMinimumSectionSize(60)
-        
-        # 设置固定列的宽度
-        self.task_table.setColumnWidth(0, 50)   # 序号
-        self.task_table.setColumnWidth(3, 150)  # 进度
-        self.task_table.setColumnWidth(4, 90)   # 状态
-        self.task_table.setColumnWidth(5, 90)   # 类型
-        self.task_table.setColumnWidth(6, 120)  # 操作
-        
-        # 启用横向滚动条（仅在需要时显示）
-        self.task_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.task_table.verticalHeader().setVisible(False)
-        self.task_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.task_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.task_table.setAlternatingRowColors(True)
-        
-        # 设置行高 - 可以根据需要调整这个值
-        self.task_table.verticalHeader().setDefaultSectionSize(50)  # 默认行高 50px
-        # 如果需要更紧凑的布局，可以设置为 40-45
-        # 如果需要更宽松的布局，可以设置为 55-60
-        
-        list_layout.addWidget(self.task_table)
-        layout.addWidget(list_group)
-        
+        layout.addWidget(toolbar)
+
+        # ---- 空状态 / 列表 堆叠 ----
+        self.home_stack = QStackedWidget()
+
+        empty_widget = QWidget()
+        empty_widget.setObjectName('emptyState')
+        empty_layout = QVBoxLayout(empty_widget)
+        empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_layout.setSpacing(10)
+        empty_title = QLabel('还没有下载任务')
+        empty_title.setObjectName('emptyTitle')
+        empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_hint = QLabel('点击下面的按钮添加第一个任务')
+        empty_hint.setObjectName('emptyHint')
+        empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_btn = QPushButton('新建任务')
+        empty_btn.clicked.connect(self.show_new_task_dialog)
+        empty_btn.setFixedWidth(120)
+        empty_layout.addWidget(empty_title)
+        empty_layout.addWidget(empty_hint)
+        empty_layout.addSpacing(6)
+        empty_layout.addWidget(empty_btn, 0, Qt.AlignmentFlag.AlignCenter)
+        self.home_stack.addWidget(empty_widget)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        cards_host = QWidget()
+        self.cards_layout = QVBoxLayout(cards_host)
+        self.cards_layout.setContentsMargins(0, 0, 0, 0)
+        self.cards_layout.setSpacing(8)
+        self.cards_layout.addStretch(1)
+        scroll.setWidget(cards_host)
+        self.home_stack.addWidget(scroll)
+
+        layout.addWidget(self.home_stack, 1)
+
+        self._task_cards = {}
         return home_widget
-    
+
+    def show_new_task_dialog(self):
+        """打开新建任务弹窗；确认后走原有解析路径添加任务"""
+        dialog = NewTaskDialog(self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.add_download_task(dialog.values())
+
+    @staticmethod
+    def _elide_text(text: str, label: QLabel, max_width: int) -> str:
+        """按标签宽度省略文本，完整内容放 ToolTip"""
+        metrics = QFontMetrics(label.font())
+        return metrics.elidedText(text, Qt.TextElideMode.ElideRight, max_width)
+
+    def _status_style(self, status) -> tuple:
+        """状态 -> (文字, 背景色, 前景色)"""
+        palette = {
+            DownloadStatus.PENDING:    ('等待中', '#f1f3f6', '#7a8794'),
+            DownloadStatus.DOWNLOADING:('下载中', '#e8f0fa', '#3f5c8c'),
+            DownloadStatus.TRANSCODING:('转码中', '#f0ebf7', '#6d5a99'),
+            DownloadStatus.PAUSED:     ('已暂停', '#fff3e0', '#b7791f'),
+            DownloadStatus.COMPLETED:  ('已完成', '#e7f5ee', '#2e8b5e'),
+            DownloadStatus.FAILED:     ('失败',   '#fdecec', '#c0524e'),
+            DownloadStatus.CANCELLED:  ('已取消', '#f1f3f6', '#98a2ae'),
+        }
+        return palette.get(status, (status.value, '#f1f3f6', '#7a8794'))
+
+    def _make_card_button(self, text: str, slot) -> QPushButton:
+        btn = QPushButton(text)
+        btn.setObjectName('cardBtn')
+        btn.setFixedHeight(24)
+        btn.clicked.connect(slot)
+        return btn
+
+    def _build_card_actions(self, card: dict, task):
+        """按任务状态重建卡片右侧操作按钮"""
+        actions = card['actions']
+        while actions.count():
+            item = actions.takeAt(0)
+            widget = item.widget()
+            if widget:
+                widget.deleteLater()
+
+        status = task.get_status()
+        tid = task.task_id
+        if status in (DownloadStatus.DOWNLOADING, DownloadStatus.TRANSCODING):
+            actions.addWidget(self._make_card_button(
+                '暂停', lambda checked=False, t=tid: self.pause_task(t)))
+            actions.addWidget(self._make_card_button(
+                '取消', lambda checked=False, t=tid: self.cancel_task(t)))
+        elif status in (DownloadStatus.PENDING, DownloadStatus.PAUSED):
+            actions.addWidget(self._make_card_button(
+                '取消', lambda checked=False, t=tid: self.cancel_task(t)))
+        else:
+            actions.addWidget(self._make_card_button(
+                '复制', lambda checked=False, t=task: self.copy_link(t)))
+            if status == DownloadStatus.COMPLETED:
+                actions.addWidget(self._make_card_button(
+                    '打开目录', lambda checked=False: self.open_save_directory()))
+            actions.addWidget(self._make_card_button(
+                '删除', lambda checked=False, t=tid: self.delete_task(t)))
+
+    def _create_task_card(self, task) -> dict:
+        """创建一张任务卡片，返回控件引用字典"""
+        frame = QFrame()
+        frame.setObjectName('taskCard')
+        frame.setMinimumHeight(78)
+        frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        outer = QVBoxLayout(frame)
+        outer.setContentsMargins(12, 9, 12, 9)
+        outer.setSpacing(5)
+
+        row1 = QHBoxLayout()
+        row1.setSpacing(10)
+        name_label = QLabel()
+        name_label.setObjectName('taskName')
+        badge = QLabel()
+        badge.setObjectName('statusBadge')
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        row1.addWidget(name_label, 1)
+        row1.addWidget(badge)
+        outer.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(10)
+        meta_label = QLabel()
+        meta_label.setObjectName('taskMeta')
+        actions = QHBoxLayout()
+        actions.setSpacing(6)
+        row2.addWidget(meta_label, 1)
+        row2.addLayout(actions)
+        outer.addLayout(row2)
+
+        progress = QProgressBar()
+        progress.setObjectName('cardProgress')
+        progress.setTextVisible(False)
+        progress.setFixedHeight(6)
+        outer.addWidget(progress)
+
+        card = {
+            'frame': frame, 'name': name_label, 'badge': badge,
+            'meta': meta_label, 'actions': actions, 'progress': progress,
+            'status': None, 'url': '', 'signature': '',
+        }
+        self._build_card_actions(card, task)
+        return card
+
+    def open_save_directory(self):
+        """打开配置中的保存目录（仅完成任务可见入口）"""
+        path = os.path.abspath(self.config.get_save_directory())
+        if not os.path.isdir(path):
+            os.makedirs(path, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
     def create_settings_tab(self) -> QWidget:
         """创建设置标签"""
         settings_widget = QWidget()
-        layout = QVBoxLayout(settings_widget)
+        outer_layout = QVBoxLayout(settings_widget)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        layout = QVBoxLayout(content)
         layout.setSpacing(12)
         layout.setContentsMargins(12, 12, 12, 12)
+        scroll.setWidget(content)
+        outer_layout.addWidget(scroll)
         
         # 下载设置
         download_group = QGroupBox("下载设置")
@@ -728,44 +1054,22 @@ class MainWindow(QMainWindow):
         dir_layout.addWidget(browse_btn)
         download_layout.addRow("保存目录:", dir_layout)
         
-        # 最大并发数
-        self.max_concurrent_spin = QSpinBox()
-        self.max_concurrent_spin.setMinimum(1)
-        self.max_concurrent_spin.setMaximum(10)
-        self.max_concurrent_spin.setValue(self.config.get_max_concurrent_tasks())
-        self.max_concurrent_spin.setMinimumHeight(44)
-        download_layout.addRow("最大并发数:", self.max_concurrent_spin)
+        # 最大并发数：图标 + 标题/副标题 + 数值 + 滑块
+        concurrency_row = self._make_concurrency_row()
+        download_layout.addRow('', concurrency_row)
 
         # 转换为MP4选项
         self.convert_to_mp4_checkbox = QCheckBox("下载完成后自动将非MP4格式视频转换为MP4")
         self.convert_to_mp4_checkbox.setChecked(self.config.get_convert_to_mp4())
-        self.convert_to_mp4_checkbox.setStyleSheet("""
-            QCheckBox {
-                font-size: 14px;
-                color: #2c3e50;
-            }
-            QCheckBox::indicator {
-                width: 20px;
-                height: 20px;
-                border: 2px solid #e9ecef;
-                border-radius: 6px;
-                background-color: white;
-            }
-            QCheckBox::indicator:checked {
-                background-color: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 1,
-                    stop: 0 #667eea,
-                    stop: 1 #764ba2
-                );
-                border: 2px solid #667eea;
-            }
-            QCheckBox::indicator:hover {
-                border: 2px solid #667eea;
-            }
-        """)
+        # 不设内联样式：字体、勾选框尺寸与状态色统一跟随全局 QCheckBox。
         download_layout.addRow("", self.convert_to_mp4_checkbox)
+        self._style_form(download_layout)
+        self._compact_group(download_group, top=4, bottom=8)
 
         layout.addWidget(download_group)
+
+        # FFmpeg（视频剪辑依赖）
+        layout.addWidget(self.build_ffmpeg_group())
 
         # yt-dlp 更新
         updater_group = QGroupBox("下载器更新（yt-dlp）")
@@ -775,13 +1079,19 @@ class MainWindow(QMainWindow):
         updater_layout.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         updater_layout.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
+        self.ytdlp_dir_line = self._make_readonly_line()
+        updater_layout.addRow("目录:", self._tool_dir_row("ytdlp", self.ytdlp_dir_line))
+
         self.ytdlp_version_label = QLabel("未检测")
-        self.ytdlp_version_label.setStyleSheet("color: #2c3e50; font-size: 13px;")
+        self.ytdlp_version_label.setObjectName('depVersion')
         updater_layout.addRow("当前版本:", self.ytdlp_version_label)
 
         self.ytdlp_status_label = QLabel("正在读取…")
+        self.ytdlp_status_label.setObjectName('depStatus')
         self.ytdlp_status_label.setWordWrap(True)
-        self.ytdlp_status_label.setStyleSheet("color: #6c757d; font-size: 12px;")
+        self.ytdlp_status_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
         updater_layout.addRow("状态:", self.ytdlp_status_label)
 
         self.ytdlp_progress = QProgressBar()
@@ -810,12 +1120,17 @@ class MainWindow(QMainWindow):
         updater_btns.addStretch()
         updater_layout.addRow("", updater_btns)
 
-        updater_hint = QLabel("更新下载独立的 yt-dlp 到项目 tools/ 目录，只影响之后新建的任务；保留上一版可回滚。")
+        updater_hint = QLabel("下载/更新写入当前工具目录；保留上一版可回滚。")
         updater_hint.setWordWrap(True)
         updater_hint.setStyleSheet("color: #6c757d; font-size: 11px;")
         updater_layout.addRow("", updater_hint)
+        self._style_form(updater_layout)
+        self._compact_group(updater_group, top=4, bottom=8)
 
         layout.addWidget(updater_group)
+
+        # N_m3u8DL-RE（m3u8 下载依赖）
+        layout.addWidget(self.build_nm3u8_group())
 
         # Webhook 设置
         webhook_group = QGroupBox("推送接收设置")
@@ -830,7 +1145,8 @@ class MainWindow(QMainWindow):
         self.webhook_port_spin.setMinimum(1024)
         self.webhook_port_spin.setMaximum(65535)
         self.webhook_port_spin.setValue(self.config.get_webhook_port())
-        self.webhook_port_spin.setMinimumHeight(44)
+        self.webhook_port_spin.setFixedWidth(100)
+        self._flat_spin(self.webhook_port_spin)
         webhook_layout.addRow("Webhook 端口:", self.webhook_port_spin)
 
         # Webhook 状态信息
@@ -858,6 +1174,8 @@ class MainWindow(QMainWindow):
         webhook_info_layout.addWidget(webhook_desc_label)
 
         webhook_layout.addRow("状态:", webhook_info_layout)
+        self._style_form(webhook_layout)
+        self._compact_group(webhook_group, top=4, bottom=8)
 
         layout.addWidget(webhook_group)
         
@@ -883,6 +1201,8 @@ class MainWindow(QMainWindow):
         cookies_dir_layout.addWidget(self.cookies_input)
         cookies_dir_layout.addWidget(cookies_browse_btn)
         cookies_layout.addRow("Cookies 文件:", cookies_dir_layout)
+        self._style_form(cookies_layout)
+        self._compact_group(cookies_group, top=4, bottom=8)
         
         layout.addWidget(cookies_group)
         
@@ -915,28 +1235,37 @@ class MainWindow(QMainWindow):
         if not hasattr(self, 'ytdlp_status_label'):
             return
         try:
-            state = self.ytdlp_manager.snapshot()
+            state = self.ytdlp_manager.snapshot(verbose=True)
         except Exception as exc:
             self.ytdlp_status_label.setText(f'读取状态失败：{exc}')
             return
 
         current = state.get('current_version') or '未检测到'
-        latest = state.get('latest_version') or ''
-        self.ytdlp_version_label.setText(
-            current + (f'（最新 {latest}）' if latest else '')
-        )
-        self.ytdlp_status_label.setText(state.get('message') or '')
+        path = state.get('path') or ''
+        ready = state.get('status') == 'idle' and current != '未检测到'
+        if ready:
+            self.ytdlp_version_label.setText(current)
+            self.ytdlp_status_label.setText(f'（{path}）' if path else '')
+        else:
+            self.ytdlp_version_label.setText(current)
+            self.ytdlp_status_label.setText(
+                (state.get('message') or '').splitlines()[0]
+            )
 
         show_bar = state.get('status') in ('downloading', 'installing', 'rolling_back')
         self.ytdlp_progress.setVisible(show_bar)
         self.ytdlp_progress.setValue(int(state.get('progress') or 0))
 
         busy = bool(state.get('busy'))
+        needs_install = bool(state.get('needs_install'))
         self.ytdlp_check_btn.setEnabled(not busy)
+        self.ytdlp_update_btn.setText('下载 yt-dlp' if needs_install else '立即更新')
         self.ytdlp_update_btn.setEnabled(
-            not busy and bool(state.get('update_available')) and bool(state.get('can_update'))
+            not busy and bool(state.get('can_update'))
+            and (needs_install or bool(state.get('update_available')))
         )
         self.ytdlp_rollback_btn.setEnabled(not busy and bool(state.get('can_rollback')))
+        self._refresh_tool_dir_line('ytdlp')
 
         if busy:
             self.ytdlp_timer.start(1500)
@@ -961,20 +1290,19 @@ class MainWindow(QMainWindow):
             self.ytdlp_manager.rollback_async()
             self.refresh_ytdlp_status()
 
-    def add_download_task(self):
-        """添加下载任务"""
-        url = self.url_input.text().strip()
-        custom_name = self.name_input.text().strip()
-        
+    def add_download_task(self, values: dict):
+        """添加下载任务：入参来自 NewTaskDialog.values()，解析路径与原表单一致"""
+        url = values.get('url', '')
+        custom_name = values.get('custom_name', '')
+
         if not url:
             QMessageBox.warning(self, "警告", "请输入视频链接！")
             return
-        
-        # 添加任务
+
         try:
-            skip_start = self.skip_start_input.value()
-            skip_end = self.skip_end_input.value()
-            exact_cut = self.exact_cut_checkbox.isChecked()
+            skip_start = values.get('skip_start', 0)
+            skip_end = values.get('skip_end', 0)
+            exact_cut = values.get('exact_cut', False)
             task = self.task_manager.add_task(
                 url, custom_name,
                 skip_start=skip_start, skip_end=skip_end, exact_cut=exact_cut,
@@ -982,146 +1310,83 @@ class MainWindow(QMainWindow):
             self.logger.info(
                 f"成功添加任务: {task.task_id}, skip={skip_start}/{skip_end}, exact_cut={exact_cut}"
             )
-
-            # 清空输入框
-            self.url_input.clear()
-            self.name_input.clear()
-            self.skip_start_input.setValue(0)
-            self.skip_end_input.setValue(0)
-            self.exact_cut_checkbox.setChecked(False)
-            
-            # 刷新任务列表
             self.refresh_task_list()
-            
             QMessageBox.information(self, "成功", f"任务 {task.task_id} 已添加！")
         except Exception as e:
             self.logger.error(f"添加任务失败: {str(e)}")
             QMessageBox.critical(self, "错误", f"添加任务失败: {str(e)}")
-    
-    def refresh_task_list(self):
-        """增量刷新任务列表：行数变化时才增删行，其余只更新数据，
-        避免每秒重建全部控件导致界面闪烁、选中丢失、按钮点空"""
-        tasks = self.task_manager.get_all_tasks()
-        
-        # 记录每行对应的 task_id，用于识别状态变化是否需要重建操作按钮
-        if not hasattr(self, '_row_task_ids'):
-            self._row_task_ids = {}
-        
-        row_count = self.task_table.rowCount()
-        if len(tasks) != row_count:
-            # 行数变化（增删任务）才整体重置
-            self.task_table.setRowCount(len(tasks))
-            self._row_task_ids = {}
-        
-        for row, task in enumerate(tasks):
-            task_id = task.task_id
-            previous_id = self._row_task_ids.get(row)
-            if previous_id != task_id:
-                # 该行是新增/换位，清空该行残留控件
-                self.task_table.removeCellWidget(row, 3)
-                self.task_table.removeCellWidget(row, 6)
-                self._row_task_ids[row] = task_id
-            
-            # 序号
-            item = self.task_table.item(row, 0)
-            if item is None or item.text() != str(task_id):
-                self.task_table.setItem(row, 0, QTableWidgetItem(str(task_id)))
-            
-            # 视频名称
-            video_name = task.video_name if task.video_name else task.custom_name if task.custom_name else "-"
-            item = self.task_table.item(row, 1)
-            if item is None or item.text() != video_name:
-                self.task_table.setItem(row, 1, QTableWidgetItem(video_name))
-            item = self.task_table.item(row, 1)
-            if item is not None:
-                skip_parts = []
-                if task.skip_start > 0:
-                    skip_parts.append(f"跳过开头 {task.skip_start:g} 秒")
-                if task.skip_end > 0:
-                    skip_parts.append(f"跳过结尾 {task.skip_end:g} 秒")
-                if task.exact_cut and skip_parts:
-                    skip_parts.append("精确切点")
-                item.setToolTip(' · '.join(skip_parts))
 
-            # 链接（截断显示）
-            url_display = task.url[:50] + "..." if len(task.url) > 50 else task.url
-            item = self.task_table.item(row, 2)
-            if item is None or item.text() != url_display:
-                self.task_table.setItem(row, 2, QTableWidgetItem(url_display))
-            
-            # 进度条（复用已有控件，仅更新数值）
-            progress_bar = self.task_table.cellWidget(row, 3)
-            if progress_bar is None:
-                progress_bar = QProgressBar()
-                progress_bar.setTextVisible(True)
-                self.task_table.setCellWidget(row, 3, progress_bar)
-            if int(progress_bar.value()) != int(task.get_progress()):
-                progress_bar.setValue(int(task.get_progress()))
-            
-            # 状态
-            status_text = task.get_status().value
-            item = self.task_table.item(row, 4)
-            if item is None or item.text() != status_text:
-                self.task_table.setItem(row, 4, QTableWidgetItem(status_text))
-                # 状态变化时重建该行的操作按钮
-                self.task_table.removeCellWidget(row, 6)
-            
-            # 下载类型
-            download_type = task.download_type.value if task.download_type else "-"
-            item = self.task_table.item(row, 5)
-            if item is None or item.text() != download_type:
-                self.task_table.setItem(row, 5, QTableWidgetItem(download_type))
-            
-            # 操作按钮 - 已重建或缺失时重新创建
-            if self.task_table.cellWidget(row, 6) is None:
-                self._create_action_widget(row, task)
-    
-    def _create_action_widget(self, row: int, task):
-        """为任务行创建操作按钮（仅首次或状态变化时调用）"""
-        action_widget = QWidget()
-        action_widget.setStyleSheet("background-color: transparent;")
-        action_layout = QHBoxLayout(action_widget)
-        action_layout.setContentsMargins(4, 2, 4, 2)
-        action_layout.setSpacing(4)
-        
-        status = task.get_status()
-        
-        def make_btn(text: str) -> QPushButton:
-            btn = QPushButton(text)
-            btn.setObjectName("secondary")
-            btn.setFixedSize(40, 20)
-            btn.setStyleSheet("font-size: 14px; font-weight: 500;color: gray;padding: 0px;")
-            return btn
-        
-        # 下载中或转码中：显示暂停和取消按钮
-        if status in [DownloadStatus.DOWNLOADING, DownloadStatus.TRANSCODING]:
-            pause_btn = make_btn("暂停")
-            pause_btn.clicked.connect(lambda checked, tid=task.task_id: self.pause_task(tid))
-            action_layout.addWidget(pause_btn)
-            
-            cancel_btn = make_btn("取消")
-            cancel_btn.clicked.connect(lambda checked, tid=task.task_id: self.cancel_task(tid))
-            action_layout.addWidget(cancel_btn)
-        
-        # 等待中或已暂停：只显示取消按钮
-        elif status in [DownloadStatus.PENDING, DownloadStatus.PAUSED]:
-            cancel_btn = make_btn("取消")
-            cancel_btn.clicked.connect(lambda checked, tid=task.task_id: self.cancel_task(tid))
-            action_layout.addWidget(cancel_btn)
-        
-        # 下载完成 / 失败 / 其他：显示复制链接和删除按钮
-        else:
-            copy_btn = make_btn("复制")
-            copy_btn.clicked.connect(lambda checked, t=task: self.copy_link(t))
-            action_layout.addWidget(copy_btn)
-            
-            delete_btn = make_btn("删除")
-            delete_btn.clicked.connect(lambda checked, tid=task.task_id: self.delete_task(tid))
-            action_layout.addWidget(delete_btn)
-        
-        action_layout.addStretch()
-        self.task_table.setCellWidget(row, 6, action_widget)
-    
+    def refresh_task_list(self):
+        """增量刷新卡片列表：复用卡片控件，只更新变化的数据，避免闪烁和滚动跳动"""
+        tasks = self.task_manager.get_all_tasks()
+        self.refresh_clip_tasks()
+        self.refresh_tools_status()
+
+        # 工具条统计
+        downloading = sum(
+            1 for t in tasks
+            if t.get_status() in (DownloadStatus.DOWNLOADING, DownloadStatus.TRANSCODING)
+        )
+        completed = sum(1 for t in tasks if t.get_status() == DownloadStatus.COMPLETED)
+        self.stats_label.setText(
+            f'共 {len(tasks)} 项 · 下载中 {downloading} · 已完成 {completed}'
+        )
+
+        # 空状态 / 列表切换
+        self.home_stack.setCurrentIndex(0 if not tasks else 1)
+        if not tasks:
+            for tid, card in list(self._task_cards.items()):
+                self.cards_layout.removeWidget(card['frame'])
+                card['frame'].deleteLater()
+                self._task_cards.pop(tid, None)
+            return
+
+        current_ids = {t.task_id for t in tasks}
+        for tid in list(self._task_cards.keys()):
+            if tid not in current_ids:
+                card = self._task_cards.pop(tid)
+                self.cards_layout.removeWidget(card['frame'])
+                card['frame'].deleteLater()
+
+        for index, task in enumerate(tasks):
+            tid = task.task_id
+            status = task.get_status()
+            card = self._task_cards.get(tid)
+            if card is None:
+                card = self._create_task_card(task)
+                self._task_cards[tid] = card
+                self.cards_layout.insertWidget(index, card['frame'])
+            elif card['status'] != status:
+                self._build_card_actions(card, task)
+
+            name = task.video_name or task.custom_name or task.url
+            card['name'].setText(self._elide_text(name, card['name'], 360))
+            card['name'].setToolTip(name)
+
+            text, bg, fg = self._status_style(status)
+            card['badge'].setText(text)
+            card['badge'].setStyleSheet(
+                f'background-color: {bg}; color: {fg};'
+            )
+
+            progress_value = int(task.get_progress())
+            card['progress'].setValue(progress_value)
+            type_text = task.download_type.value if task.download_type else '未知'
+            meta = f'{type_text} · {progress_value}% · {task.url}'
+            card['meta'].setText(self._elide_text(meta, card['meta'], 520))
+
+            tips = [f'链接: {task.url}']
+            if task.skip_start > 0:
+                tips.append(f'跳过开头 {task.skip_start:g} 秒')
+            if task.skip_end > 0:
+                tips.append(f'跳过结尾 {task.skip_end:g} 秒')
+            if task.exact_cut:
+                tips.append('精确切点')
+            if task.error_message:
+                tips.append(f'错误: {task.error_message}')
+            card['meta'].setToolTip(' · '.join(tips))
+            card['status'] = status
+
     def pause_task(self, task_id: int):
         """暂停任务"""
         if self.task_manager.pause_task(task_id):
@@ -1222,7 +1487,7 @@ class MainWindow(QMainWindow):
             self.config.set('download', 'save_directory', save_dir)
             
             # 保存最大并发数
-            max_concurrent = self.max_concurrent_spin.value()
+            max_concurrent = self.max_concurrent_slider.value()
             self.task_manager.update_max_concurrent_tasks(max_concurrent)
             
             # 保存 cookies 文件
@@ -1266,7 +1531,7 @@ class MainWindow(QMainWindow):
             
             # 更新界面
             self.save_dir_input.setText(self.config.get_save_directory())
-            self.max_concurrent_spin.setValue(self.config.get_max_concurrent_tasks())
+            self.max_concurrent_slider.setValue(self.config.get_max_concurrent_tasks())
             self.cookies_input.setText(self.config.get_cookies_file())
             self.convert_to_mp4_checkbox.setChecked(self.config.get_convert_to_mp4())
             self.webhook_port_spin.setValue(self.config.get_webhook_port())
@@ -1280,6 +1545,10 @@ class MainWindow(QMainWindow):
             # 停止定时刷新
             if hasattr(self, 'refresh_timer'):
                 self.refresh_timer.stop()
+            if hasattr(self, 'ytdlp_timer'):
+                self.ytdlp_timer.stop()
+            if hasattr(self, 'nm3u8_timer'):
+                self.nm3u8_timer.stop()
 
             # 停止 Webhook 服务器
             if hasattr(self, 'webhook_server'):
@@ -1288,6 +1557,8 @@ class MainWindow(QMainWindow):
             # 关闭任务管理器
             if hasattr(self, 'task_manager'):
                 self.task_manager.shutdown()
+            if hasattr(self, 'clip_manager'):
+                self.clip_manager.shutdown()
 
             self.logger.info("桌面端应用关闭")
             event.accept()

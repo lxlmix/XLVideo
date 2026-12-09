@@ -70,6 +70,13 @@ class ConfigManager:
             'n_m3u8dl_re_path': ''
         }
 
+        # 外部工具目录（桌面端可选；为空时使用应用同级 tools 目录）
+        default_config['tools'] = {
+            'ffmpeg_dir': '',
+            'ytdlp_dir': '',
+            'n_m3u8dl_re_dir': ''
+        }
+
         # Webhook 配置
         default_config['webhook'] = {
             'port': '5001'
@@ -196,6 +203,31 @@ class ConfigManager:
     def get_n_m3u8dl_re_path(self):
         """获取 N_m3u8DL-RE 路径"""
         return self.get('n_m3u8dl_re', 'n_m3u8dl_re_path', '')
+
+    def get_tool_dir(self, tool: str) -> str:
+        """获取自定义工具目录（ffmpeg / ytdlp / n_m3u8dl_re）"""
+        keys = {
+            'ffmpeg': 'ffmpeg_dir',
+            'ytdlp': 'ytdlp_dir',
+            'n_m3u8dl_re': 'n_m3u8dl_re_dir',
+        }
+        key = keys.get(tool)
+        if not key:
+            raise KeyError('未知工具: %s' % tool)
+        return (self.get('tools', key, '') or '').strip()
+
+    def set_tool_dir(self, tool: str, path: str):
+        """设置自定义工具目录；空串表示恢复默认应用同级 tools。"""
+        keys = {
+            'ffmpeg': 'ffmpeg_dir',
+            'ytdlp': 'ytdlp_dir',
+            'n_m3u8dl_re': 'n_m3u8dl_re_dir',
+        }
+        key = keys.get(tool)
+        if not key:
+            raise KeyError('未知工具: %s' % tool)
+        self.set('tools', key, (path or '').strip())
+
 
     def get_webhook_port(self):
         """获取 Webhook 端口"""
