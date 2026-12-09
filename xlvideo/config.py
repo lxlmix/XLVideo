@@ -1,6 +1,26 @@
 import os
+import sys
 import configparser
 import threading
+
+
+def _app_root() -> str:
+    """应用根目录：打包后为 exe 所在目录，源码运行时为项目根。
+
+    兼容两种打包器（与 xlvideo.tool_paths.app_dir() 同一规则，但不 import 该
+    模块以避免循环导入）：
+    - PyInstaller：设置 sys.frozen=True，sys.executable 即主 exe。
+    - Nuitka：不设 sys.frozen，但注入 __compiled__ 全局；此时 sys.executable
+      指向捆绑的 python.exe，真正的主 exe 在 sys.argv[0]。
+    两者都用 sys.argv[0] 所在目录，稳定且一致。
+    """
+    is_packaged = bool(getattr(sys, 'frozen', False)) or '__compiled__' in globals()
+    if is_packaged and sys.argv and sys.argv[0]:
+        return os.path.dirname(os.path.abspath(sys.argv[0]))
+    if is_packaged and getattr(sys, 'frozen', False) and sys.executable:
+        # argv[0] 不可用时退回 executable（PyInstaller 场景）
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 class ConfigManager:
@@ -34,7 +54,7 @@ class ConfigManager:
             os.makedirs(config_dir, exist_ok=True)
             config_path = os.path.join(config_dir, 'config.ini')
         else:
-            config_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'config.ini')
+            config_path = os.path.join(_app_root(), 'config.ini')
 
         # 如果配置文件不存在，创建默认配置
         if not os.path.exists(config_path):
@@ -145,7 +165,7 @@ class ConfigManager:
     
     def get_default_save_dir(self):
         """获取默认保存目录（项目根/downloads），同时作为相对路径的解析基准"""
-        return os.path.join(os.path.dirname(os.path.dirname(__file__)), 'downloads')
+        return os.path.join(_app_root(), 'downloads')
 
     def get_save_directory(self):
         """获取下载保存目录

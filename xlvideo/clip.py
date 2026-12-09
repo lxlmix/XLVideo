@@ -14,7 +14,7 @@ from typing import List, Optional, Callable
 
 from xlvideo.config import ConfigManager
 from xlvideo.logger import LogManager
-from xlvideo.tools_manager import build_child_env, resolve_tool
+from xlvideo.tools_manager import build_child_env, resolve_tool, subprocess_kwargs
 
 
 def build_temp_output_path(final_path: str) -> str:
@@ -139,7 +139,8 @@ class ClipProcessor:
         ]
         result = subprocess.run(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding='utf-8', errors='ignore'
+            text=True, encoding='utf-8', errors='ignore',
+            **subprocess_kwargs()
         )
         if result.returncode != 0:
             raise RuntimeError(f'ffprobe 读取时长失败: {result.stderr.strip()[:200]}')
@@ -266,7 +267,8 @@ class ClipProcessor:
             process = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding='utf-8', errors='ignore', bufsize=1,
-                env=build_child_env()
+                env=build_child_env(),
+                **subprocess_kwargs()
             )
             with task.lock:
                 task.process = process

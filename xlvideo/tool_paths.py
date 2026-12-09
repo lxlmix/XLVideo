@@ -11,6 +11,7 @@
 """
 import os
 import shutil
+import subprocess
 import sys
 from typing import Optional, Tuple
 
@@ -33,14 +34,26 @@ def set_tools_dir(path: str) -> None:
     _TOOLS_DIR_OVERRIDE = os.path.abspath(os.path.expanduser(path)) if path else ''
 
 
+def _is_packaged() -> bool:
+    """是否打包运行：PyInstaller 设 sys.frozen，Nuitka 注入 __compiled__。"""
+    return bool(getattr(sys, 'frozen', False)) or '__compiled__' in globals()
+
+
 def project_root() -> str:
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def app_dir() -> str:
-    """应用所在目录：打包后是 exe 目录，源码运行时是项目根。"""
-    if getattr(sys, 'frozen', False) and sys.executable:
-        return os.path.dirname(os.path.abspath(sys.executable))
+    """应用所在目录：打包后是 exe 目录，源码运行时是项目根。
+
+    兼容 PyInstaller 与 Nuitka。Nuitka 下 sys.executable 指向捆绑的
+    python.exe，真正的主 exe 在 sys.argv[0]，故统一以 argv[0] 为准。
+    """
+    if _is_packaged():
+        if sys.argv and sys.argv[0]:
+            return os.path.dirname(os.path.abspath(sys.argv[0]))
+        if getattr(sys, 'frozen', False) and sys.executable:
+            return os.path.dirname(os.path.abspath(sys.executable))
     return project_root()
 
 
@@ -183,6 +196,23 @@ def resolve_tool_info(
 
 def resolve_tool(tool: str, config: Optional[ConfigManager] = None) -> str:
     return resolve_tool_info(tool, config)[0]
+
+
+def subprocess_kwargs() -> dict:
+    """返回隐藏 Windows 控制台窗口所需的 subprocess 关键字参数。
+
+    桌面端以 console=False 打包后仍是 GUI 进程，但它启动的 yt-dlp /
+    ffmpeg / N_m3u8DL-RE 都是控制台程序，默认会弹出黑色 cmd 窗口。
+    在 Windows 下用 CREATE_NO_WINDOW + STARTUPINFO 彻底隐藏；
+    非 Windows 或源码控制台调试环境返回空字典，不影响行为。
+    """
+    if os.name != 'nt':
+        return {}
+    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = 0  # SW_HIDE
+    return {'creationflags': flags, 'startupinfo': startupinfo}
 
 
 def build_child_env(config: Optional[ConfigManager] = None) -> dict:

@@ -27,6 +27,7 @@ from xlvideo.tool_paths import (
     dir_status,
     effective_tool_dir,
     resolve_tool_info,
+    subprocess_kwargs,
 )
 from xlvideo.tools_manager import ACCELERATOR_PREFIXES
 
@@ -165,6 +166,7 @@ class Nm3u8Manager:
                 errors='ignore',
                 timeout=10,
                 env=build_child_env(self.config),
+                **subprocess_kwargs(),
             )
         except (OSError, subprocess.SubprocessError):
             return False, ''

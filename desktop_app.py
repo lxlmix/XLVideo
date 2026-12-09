@@ -323,8 +323,8 @@ class MainWindow(DesktopTabsMixin, QMainWindow):
     def init_ui(self):
         """初始化用户界面：左侧导航 + 右侧 QStackedWidget"""
         self.setWindowTitle(f'XLVideo - 视频下载器 v{__version__}')
-        app_icon = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app.ico')
-        if os.path.isfile(app_icon):
+        app_icon = _app_icon_path()
+        if app_icon:
             self.setWindowIcon(QIcon(app_icon))
         self.setGeometry(270, 190, 900, 600)
         self.setMinimumSize(900, 600)
@@ -1568,9 +1568,87 @@ class MainWindow(DesktopTabsMixin, QMainWindow):
             event.accept()  # 即使出错也要接受关闭事件
 
 
+def _app_icon_path() -> str:
+    """定位 app.ico，兼容源码运行与 PyInstaller 打包。
+
+    打包后 app.ico 位于 _internal/（即 sys._MEIPASS），源码运行时位于项目根。
+    """
+    candidates = [
+        os.path.join(getattr(sys, '_MEIPASS', ''), 'app.ico'),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app.ico'),
+        os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), 'app.ico'),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return ''
+
+
+def _set_win_app_user_model_id(app_id: str = 'XLVideo.Desktop.v1') -> None:
+    """设置 Windows AppUserModelID，决定任务栏 / Alt+Tab 的图标与分组。
+
+    PyInstaller 程序默认没有该 ID，Windows 会回退到通用图标（任务栏看不
+    到 app.ico）。必须在创建 QApplication 之前、且在任何窗口显示之前调用。
+    非 Windows 平台静默跳过。
+    """
+    if os.name != 'nt':
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+    except Exception:
+        # 设置失败不影响应用主体功能，仅可能让任务栏图标回退为默认
+        pass
+
+
+def _force_win_taskbar_icon(hwnd: int) -> None:
+    """用 Win32 API 直接给窗口设置图标，确保任务栏 / Alt+Tab 显示 app.ico。
+
+    Qt 的 setWindowIcon 在某些情况下（尤其 PyInstaller 打包后）不会传递到
+    Windows 任务栏。这里在窗口创建后直接用 LoadImageW 从文件加载图标，
+    再用 WM_SETICON 设置大/小图标，绕过 Qt 的图标传递链。
+
+    必须在窗口 show() 之后调用（此时原生窗口句柄已存在）。
+    """
+    if os.name != 'nt' or not hwnd:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        icon_path = _app_icon_path()
+        if not icon_path:
+            return
+
+        u = ctypes.windll.user32
+        u.LoadImageW.argtypes = [
+            wintypes.HINSTANCE, ctypes.c_wchar_p, wintypes.UINT,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        ]
+        u.LoadImageW.restype = wintypes.HICON
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x10
+        hicon = u.LoadImageW(None, icon_path, IMAGE_ICON, 0, 0, LR_LOADFROMFILE)
+        if not hicon:
+            return
+        WM_SETICON = 0x0080
+        ICON_SMALL, ICON_BIG = 0, 1
+        u.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon)
+        u.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon)
+    except Exception:
+        # 图标设置失败不影响主体功能
+        pass
+
+
 def main():
     """主函数"""
+    _set_win_app_user_model_id()
     app = QApplication(sys.argv)
+
+    # 应用级图标：任务栏 / Alt+Tab / 窗口未单独设置时的兜底
+    icon_path = _app_icon_path()
+    if icon_path:
+        app.setWindowIcon(QIcon(icon_path))
     
     # 设置应用程序字体 - 使用现代字体
     font = QFont("Microsoft YaHei UI", 10)
@@ -1580,7 +1658,10 @@ def main():
     # 创建并显示主窗口
     window = MainWindow()
     window.show()
-    
+
+    # 窗口显示后强制设置 Win32 图标，保证任务栏 / Alt+Tab 显示 app.ico
+    _force_win_taskbar_icon(int(window.winId()))
+
     sys.exit(app.exec())
 
 

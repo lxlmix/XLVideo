@@ -26,6 +26,7 @@ from xlvideo.tool_paths import (
     dir_status,
     effective_tool_dir,
     resolve_tool_info,
+    subprocess_kwargs,
 )
 from xlvideo.tools_manager import ACCELERATOR_PREFIXES
 
@@ -93,6 +94,7 @@ def _run_version(path: str) -> Tuple[bool, str]:
             errors='ignore',
             timeout=12,
             env=build_child_env(),
+            **subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return False, ''

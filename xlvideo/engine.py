@@ -10,7 +10,7 @@ from urllib.parse import urljoin
 
 from xlvideo.config import ConfigManager
 from xlvideo.logger import LogManager
-from xlvideo.tools_manager import build_child_env, resolve_tool
+from xlvideo.tools_manager import build_child_env, resolve_tool, subprocess_kwargs
 from xlvideo.ytdlp_manager import resolve_ytdlp
 
 
@@ -112,7 +112,8 @@ def probe_video_duration(url: str, headers: dict, logger=None) -> Optional[float
     try:
         result = subprocess.run(
             cmd, capture_output=True, text=True, timeout=25,
-            encoding='utf-8', errors='ignore', env=build_child_env()
+            encoding='utf-8', errors='ignore', env=build_child_env(),
+            **subprocess_kwargs()
         )
         if result.returncode == 0:
             value = float(result.stdout.strip().splitlines()[0])
@@ -499,7 +500,8 @@ class DownloadEngine:
                 text=True,
                 encoding='utf-8',
                 errors='ignore',
-                env=build_child_env()
+                env=build_child_env(),
+                **subprocess_kwargs()
             )
             
             # 读取输出并解析进度
@@ -684,7 +686,8 @@ class DownloadEngine:
                 text=True,
                 encoding='utf-8',
                 errors='ignore',
-                env=build_child_env()
+                env=build_child_env(),
+                **subprocess_kwargs()
             )
             
             # 读取输出并解析进度
@@ -896,7 +899,8 @@ class DownloadEngine:
                 text=True,
                 encoding='utf-8',
                 errors='ignore',
-                env=build_child_env()
+                env=build_child_env(),
+                **subprocess_kwargs()
             )
 
             if result.returncode == 0 and os.path.exists(temp_output):

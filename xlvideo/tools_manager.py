@@ -39,6 +39,7 @@ from xlvideo.tool_paths import (
     resolve_tool,
     resolve_tool_info,
     set_tools_dir,
+    subprocess_kwargs,
 )
 
 # FFmpeg-Builds GPL static：基于 n9.0.2 + 982 commits，固定 autobuild 而非 latest。
@@ -127,6 +128,7 @@ def _probe(path: str) -> Tuple[bool, str]:
             encoding='utf-8',
             errors='ignore',
             timeout=8,
+            **subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return False, ''
