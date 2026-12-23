@@ -1,6 +1,6 @@
 # 🎬 XLVideo — 视频下载与文件处理控制台
 
-简体中文
+简体中文 · [English](README_EN.md)
 
 <div align="center">
 
