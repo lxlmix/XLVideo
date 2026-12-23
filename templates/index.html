@@ -20,7 +20,7 @@
   <aside class="sidebar">
     <div class="brand">
       <img class="brand-mark" src="{{ url_for('static', filename='brand-mark.png') }}" alt="" aria-hidden="true">
-      <span class="brand-copy"><strong>XLVIDEO</strong><small class="mono">TOOLS / v1.0.1</small></span>
+      <span class="brand-copy"><strong>XLVIDEO</strong><small class="mono">TOOLS / v1.0.2</small></span>
     </div>
     <div class="nav-caption mono">MODULE INDEX <span>05</span></div>
     <nav class="nav" role="tablist" aria-label="主导航" aria-orientation="vertical">
@@ -265,7 +265,7 @@
                 <div class="mode-card" data-mode="add_prefix" onclick="selectRenameMode('add_prefix')">添加前缀</div>
                 <div class="mode-card" data-mode="add_suffix" onclick="selectRenameMode('add_suffix')">添加后缀</div>
                 <div class="mode-card" data-mode="sequential" onclick="selectRenameMode('sequential')">序号重命名</div>
-                <div class="mode-card" data-mode="delete_chars" onclick="selectRenameMode('delete_chars')">删除字符</div>
+                <div class="mode-card" data-mode="delete_chars" onclick="selectRenameMode('delete_chars')">首尾替换</div>
                 <div class="mode-card" data-mode="case_convert" onclick="selectRenameMode('case_convert')">大小写转换</div>
                 <div class="mode-card" data-mode="regex_replace" onclick="selectRenameMode('regex_replace')">正则替换</div>
             </div>
@@ -291,8 +291,17 @@
                     <small class="field-hint">使用 {seq} 作为序号占位符，补零位数控制如 01、001 等格式</small>
                 </div>
                 <div class="mode-params" id="params-delete_chars">
-                    <div class="param-row"><label>要删除的字符</label><input type="text" id="dc-chars" placeholder="如：【】广告 "></div>
-                    <small class="field-hint">输入的每个字符都会从文件名中删除</small>
+                    <div class="param-row">
+                        <label>替换位置</label>
+                        <select id="dc-direction" style="max-width: 120px;">
+                            <option value="start">开头</option>
+                            <option value="end">结尾</option>
+                        </select>
+                        <label style="min-width: 60px; margin-left: 10px;">字符数</label>
+                        <input type="number" id="dc-count" value="1" min="0" style="max-width: 90px;">
+                    </div>
+                    <div class="param-row"><label>替换为</label><input type="text" id="dc-replacement" placeholder="留空则删除这些字符"></div>
+                    <small class="field-hint">把标题开头或结尾的指定数量字符替换为这里的内容；替换为留空相当于删除，扩展名不受影响</small>
                 </div>
                 <div class="mode-params" id="params-case_convert">
                     <div class="param-row"><label>转换方式</label>
@@ -493,7 +502,7 @@
 
     <footer class="statusbar mono">
       <span><span class="status-ok">●</span> SYSTEM READY</span>
-      <span class="status-mid">XLVIDEO / WEB CONSOLE · v1.0.1 · LOCAL BUILD</span>
+      <span class="status-mid">XLVIDEO / WEB CONSOLE · v1.0.2 · LOCAL BUILD</span>
       <span class="status-clock" id="statusClock">--:--:--</span>
     </footer>
   </div>
@@ -1882,7 +1891,7 @@
                 case 'sequential':
                     return { format: val('sq-format'), start: val('sq-start'), step: val('sq-step'), pad: val('sq-pad') };
                 case 'delete_chars':
-                    return { chars: val('dc-chars') };
+                    return { direction: val('dc-direction'), count: val('dc-count'), replacement: val('dc-replacement') };
                 case 'case_convert':
                     return { case: val('cc-case') };
                 case 'regex_replace':

@@ -82,9 +82,24 @@ def compute_new_name(mode, filename, params, index):
         return new_base, ext
 
     if mode == 'delete_chars':
-        new_base = base
-        for char in params.get('chars', ''):
-            new_base = new_base.replace(char, '')
+        # 首尾替换：把标题开头/结尾 x 个字符替换为指定文本；替换文本留空即删除。
+        # 仅处理标题（不含扩展名），扩展名原样保留。
+        direction = params.get('direction', 'start')
+        replacement = params.get('replacement', '') or ''
+        try:
+            count = int(params.get('count', 0))
+        except (TypeError, ValueError):
+            count = 0
+        if count <= 0 or not base:
+            return base, ext
+        count = min(count, len(base))
+        if direction == 'end':
+            new_base = base[:-count] + replacement
+        else:
+            new_base = replacement + base[count:]
+        # 整个标题被替换且替换文本为空会产生空名，此时保持原名不变
+        if not new_base:
+            return base, ext
         return new_base, ext
 
     if mode == 'case_convert':

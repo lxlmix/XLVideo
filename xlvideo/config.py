@@ -12,14 +12,15 @@ def _app_root() -> str:
     - PyInstaller：设置 sys.frozen=True，sys.executable 即主 exe。
     - Nuitka：不设 sys.frozen，但注入 __compiled__ 全局；此时 sys.executable
       指向捆绑的 python.exe，真正的主 exe 在 sys.argv[0]。
-    两者都用 sys.argv[0] 所在目录，稳定且一致。
     """
     is_packaged = bool(getattr(sys, 'frozen', False)) or '__compiled__' in globals()
-    if is_packaged and sys.argv and sys.argv[0]:
-        return os.path.dirname(os.path.abspath(sys.argv[0]))
-    if is_packaged and getattr(sys, 'frozen', False) and sys.executable:
-        # argv[0] 不可用时退回 executable（PyInstaller 场景）
+    if getattr(sys, 'frozen', False) and sys.executable:
         return os.path.dirname(os.path.abspath(sys.executable))
+    if is_packaged:
+        if sys.argv and sys.argv[0]:
+            return os.path.dirname(os.path.abspath(sys.argv[0]))
+        if sys.executable:
+            return os.path.dirname(os.path.abspath(sys.executable))
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 

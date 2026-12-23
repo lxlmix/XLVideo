@@ -115,13 +115,32 @@ def test_batch_limit_and_skip_validation():
     ('add_prefix', {'prefix': 'P_'}, 'P_视频2026'),
     ('add_suffix', {'suffix': '_v2'}, '视频2026_v2'),
     ('sequential', {'format': '文件_{seq:03d}', 'start': 1, 'step': 2, 'pad': 3}, '文件_001'),
-    ('delete_chars', {'chars': '02'}, '视频6'),
+    ('delete_chars', {'direction': 'start', 'count': 2, 'replacement': 'XX'}, 'XX2026'),
     ('case_convert', {'case': 'upper'}, '视频2026'),
     ('regex_replace', {'pattern': r'(\d+)', 'replacement': r'[\1]'}, '视频[2026]'),
 ])
 def test_compute_new_name_all_modes(mode, params, expected):
     base, ext = compute_new_name(mode, '视频2026.mp4', params, 0)
     assert (base, ext) == (expected, 'mp4')
+
+
+def test_replace_ends_edges():
+    # 结尾删除（替换文本留空）
+    assert compute_new_name(
+        'delete_chars', '视频2026.mp4', {'direction': 'end', 'count': 2}, 0
+    ) == ('视频20', 'mp4')
+    # x=0 不改名（即使是替换文本非空）
+    assert compute_new_name(
+        'delete_chars', '视频2026.mp4', {'direction': 'start', 'count': 0, 'replacement': 'X'}, 0
+    ) == ('视频2026', 'mp4')
+    # x 超出标题长度：整个标题替换为替换文本
+    assert compute_new_name(
+        'delete_chars', '视频2026.mp4', {'direction': 'end', 'count': 99, 'replacement': '新标题'}, 0
+    ) == ('新标题', 'mp4')
+    # x 超出标题长度且替换为空：保持原名不变，不生成空名
+    assert compute_new_name(
+        'delete_chars', '视频2026.mp4', {'direction': 'start', 'count': 99, 'replacement': ''}, 0
+    ) == ('视频2026', 'mp4')
 
 
 def test_batch_rename_preview_conflict_and_execute(tmp_path):

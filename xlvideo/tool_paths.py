@@ -46,13 +46,17 @@ def project_root() -> str:
 def app_dir() -> str:
     """应用所在目录：打包后是 exe 目录，源码运行时是项目根。
 
-    兼容 PyInstaller 与 Nuitka。Nuitka 下 sys.executable 指向捆绑的
-    python.exe，真正的主 exe 在 sys.argv[0]，故统一以 argv[0] 为准。
+    兼容 PyInstaller 与 Nuitka：
+    - PyInstaller 设 sys.frozen=True，sys.executable 即主 exe；
+    - Nuitka 不设 sys.frozen（注入 __compiled__），sys.executable 指向
+      捆绑的 python.exe，真正的主 exe 在 sys.argv[0]。
     """
+    if getattr(sys, 'frozen', False) and sys.executable:
+        return os.path.dirname(os.path.abspath(sys.executable))
     if _is_packaged():
         if sys.argv and sys.argv[0]:
             return os.path.dirname(os.path.abspath(sys.argv[0]))
-        if getattr(sys, 'frozen', False) and sys.executable:
+        if sys.executable:
             return os.path.dirname(os.path.abspath(sys.executable))
     return project_root()
 

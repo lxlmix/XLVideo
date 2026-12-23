@@ -8,7 +8,7 @@
 ;   - 默认安装到 {userappdata}\XLVideo，避免 Program Files 无写权限。
 
 #define MyAppName "XLVideo"
-#define MyAppVersion "1.0.1"
+#define MyAppVersion "1.0.2"
 #define MyAppPublisher "XLVideo Team"
 #define MyAppExeName "XLVideo.exe"
 

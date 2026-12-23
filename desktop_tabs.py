@@ -31,7 +31,7 @@ RENAME_MODE_LABELS = {
     'add_prefix': '添加前缀',
     'add_suffix': '添加后缀',
     'sequential': '序号重命名',
-    'delete_chars': '删除字符',
+    'delete_chars': '首尾替换',
     'case_convert': '大小写转换',
     'regex_replace': '正则替换',
 }
@@ -656,7 +656,11 @@ class DesktopTabsMixin:
                 ('start', '起始序号', QSpinBox), ('step', '步长', QSpinBox),
                 ('pad', '补零位数', QSpinBox),
             ],
-            'delete_chars': [('chars', '要删除的字符', QLineEdit)],
+            'delete_chars': [
+                ('direction', '替换位置', QComboBox),
+                ('count', '字符数', QSpinBox),
+                ('replacement', '替换为', QLineEdit),
+            ],
             'regex_replace': [('pattern', '正则表达式', QLineEdit),
                               ('replacement', '替换为', QLineEdit)],
         }
@@ -676,17 +680,29 @@ class DesktopTabsMixin:
                 widgets['case'] = combo
             else:
                 for key, label, widget_type in specs.get(mode, []):
+                    if widget_type is QComboBox:
+                        control = QComboBox()
+                        control.setMinimumHeight(40)
+                        control.setFixedWidth(200)
+                        control.addItem('开头', 'start')
+                        control.addItem('结尾', 'end')
+                        form.addRow(label + ':', control)
+                        widgets[key] = control
+                        continue
                     control = widget_type()
                     if widget_type is QLineEdit:
                         control.setMinimumHeight(40)
                         control.setFixedWidth(200)
                         if key == 'format':
                             control.setText('文件_{seq}')
+                        if key == 'replacement':
+                            control.setPlaceholderText('留空则删除这些字符')
                     else:
                         control.setMinimumHeight(40)
                         control.setFixedWidth(88)
                         control.setRange(0, 10000)
-                        control.setValue({'start': 1, 'step': 1, 'pad': 2}.get(key, 0))
+                        control.setValue({'start': 1, 'step': 1, 'pad': 2, 'count': 1}.get(key, 0))
+                        self._flat_spin(control)
                     form.addRow(label + ':', control)
                     widgets[key] = control
             self._style_form(form)
@@ -946,7 +962,7 @@ class DesktopTabsMixin:
             start_spin.setRange(0, 86400)
             start_spin.setDecimals(1)
             start_spin.setValue(params['trim_start'])
-            start_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._flat_spin(start_spin)
             start_spin.valueChanged.connect(
                 lambda value, p=path: self._clip_param_changed(p, 'trim_start', value)
             )
@@ -956,7 +972,7 @@ class DesktopTabsMixin:
             end_spin.setRange(0, 86400)
             end_spin.setDecimals(1)
             end_spin.setValue(params['trim_end'])
-            end_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._flat_spin(end_spin)
             end_spin.valueChanged.connect(
                 lambda value, p=path: self._clip_param_changed(p, 'trim_end', value)
             )
@@ -966,6 +982,8 @@ class DesktopTabsMixin:
             for mode, label in CLIP_MODE_LABELS.items():
                 mode_combo.addItem(label, mode)
             mode_combo.setCurrentIndex(mode_combo.findData(params['mode']))
+            mode_combo.setMinimumHeight(30)
+            mode_combo.setMaximumHeight(30)
             mode_combo.currentIndexChanged.connect(
                 lambda _index, p=path, combo=mode_combo: self._clip_param_changed(
                     p, 'mode', combo.currentData()

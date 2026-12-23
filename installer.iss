@@ -3,7 +3,7 @@
 ; 说明：默认安装到当前用户AppData目录，避免 Program Files 无写权限导致配置/下载失败。
 
 #define MyAppName "XLVideo"
-#define MyAppVersion "1.0.1"
+#define MyAppVersion "1.0.2"
 #define MyAppPublisher "XLVideo Team"
 #define MyAppExeName "XLVideo.exe"
 
