@@ -348,14 +348,16 @@
                 </select>
             </div>
             <div class="form-row"><label>写入软字幕</label>
-                <label style="display: flex; align-items: center; gap: 10px; cursor: pointer;">
-                    <input type="checkbox" id="clipGlobalSubtitle" style="width: auto; margin: 0;">
-                    <span>开启后自动查找同名字幕并作为软字幕轨道写入（不压制到画面）</span>
-                </label>
-                <small class="field-hint">
-                    查找优先级 .srt &gt; .ass &gt; .ssa &gt; .vtt，MP4 字幕转为 mov_text（ASS 特效会丢失），MKV 可原样内嵌。
-                    两种处理模式写入的都是软字幕轨道。裁剪秒数均为 0 且未开启字幕时无法提交。
-                </small>
+                <div class="form-stack">
+                    <label style="display: flex; align-items: center; gap: 10px; cursor: pointer;">
+                        <input type="checkbox" id="clipGlobalSubtitle" style="width: auto; margin: 0;">
+                        <span>开启后自动查找同名字幕并作为软字幕轨道写入（不压制到画面）</span>
+                    </label>
+                    <small class="field-hint" style="margin-top: 0;">
+                        查找优先级 .srt &gt; .ass &gt; .ssa &gt; .vtt，MP4 字幕转为 mov_text（ASS 特效会丢失），MKV 可原样内嵌。
+                        两种处理模式写入的都是软字幕轨道。裁剪秒数均为 0 且未开启字幕时无法提交。
+                    </small>
+                </div>
             </div>
             <div class="button-group"><button class="btn btn-secondary" onclick="clipApplyGlobal()">应用到全部文件</button></div>
         </div>
@@ -408,15 +410,17 @@
             <h3>下载设置</h3>
             <div class="form-row">
                 <label>保存目录</label>
-                <select id="saveDirectory"></select>
-                <div style="display: flex; align-items: center; gap: 10px; margin-top: 6px;">
-                    <input type="text" id="saveSubdir" placeholder="可选子文件夹，如 video" style="flex: 1;">
-                    <button class="btn btn-secondary" onclick="applySaveSubdir()" style="white-space: nowrap;">应用子目录</button>
+                <div class="form-stack">
+                    <select id="saveDirectory"></select>
+                    <div style="display: flex; align-items: center; gap: 10px;">
+                        <input type="text" id="saveSubdir" placeholder="可选子文件夹，如 video" style="flex: 1;">
+                        <button class="btn btn-secondary" onclick="applySaveSubdir()" style="white-space: nowrap;">应用子目录</button>
+                    </div>
+                    <small class="field-hint" style="margin-top: 0;">
+                        下拉选择镜像内已挂载的根目录；如需保存到子文件夹，在输入框填写名称（如 video）后点「应用子目录」，
+                        实际路径为 根目录/video。Docker 默认根目录为 /app/downloads。
+                    </small>
                 </div>
-                <small class="field-hint">
-                    下拉选择镜像内已挂载的根目录；如需保存到子文件夹，在输入框填写名称（如 video）后点「应用子目录」，
-                    实际路径为 根目录/video。Docker 默认根目录为 /app/downloads。
-                </small>
             </div>
             <div class="form-row"><label>最大并发数</label>
                 <select id="maxConcurrent">
@@ -465,11 +469,13 @@
         <div class="settings-section">
             <h3>Cookies 设置（可选）</h3>
             <div class="form-row"><label>Cookies 文件</label>
-                <div style="display: flex; align-items: center; gap: 10px;">
-                    <input type="text" id="cookiesFile" placeholder="留空表示不使用 cookies" style="flex: 1;">
-                    <button class="btn btn-secondary" onclick="openCookiePicker()" style="white-space: nowrap;">浏览</button>
+                <div class="form-stack">
+                    <div style="display: flex; align-items: center; gap: 10px;">
+                        <input type="text" id="cookiesFile" placeholder="留空表示不使用 cookies" style="flex: 1;">
+                        <button class="btn btn-secondary" onclick="openCookiePicker()" style="white-space: nowrap;">浏览</button>
+                    </div>
+                    <small id="cookieDirHint" class="field-hint" style="margin-top: 0;">默认读取配置目录下的 .txt 文件（Docker 为 /app/config）</small>
                 </div>
-                <small id="cookieDirHint" class="field-hint">默认读取配置目录下的 .txt 文件（Docker 为 /app/config）</small>
             </div>
         </div>
 
