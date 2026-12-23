@@ -25,6 +25,20 @@
 
 一个页面完成视频下载、批量处理与文件整理。Web 端提供下载、批量下载、视频剪辑、批量重命名、设置五个标签页；桌面端提供「主页 + 设置」。yt-dlp 与 N_m3u8DL-RE 自动分流，M3U8、普通视频、批量任务走同一套队列，也可接收浏览器插件推送的链接自动建任务。
 
+## 🖼️ 界面预览
+
+<img src="docs/screenshots/home.png" alt="主页 · 下载任务" width="100%">
+
+| 批量下载 | 视频剪辑 |
+| :---: | :---: |
+| ![批量下载](docs/screenshots/batch-download.png) | ![视频剪辑](docs/screenshots/clip.png) |
+
+| 批量重命名 · 首尾替换 | 设置 |
+| :---: | :---: |
+| ![批量重命名](docs/screenshots/rename.png) | ![设置](docs/screenshots/settings.png) |
+
+> 以上为 Web 端界面（Docker 与本地部署共用同一套页面），桌面端提供同样的功能。
+
 ## ✨ 功能特性
 
 ### 下载能力

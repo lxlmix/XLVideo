@@ -25,6 +25,20 @@ English · [简体中文](README.md)
 
 Download videos, batch process them and organize files from a single page. The web UI has five tabs — Download, Batch Download, Video Clipping, Batch Rename and Settings; the desktop app has a Home page plus Settings. yt-dlp and N_m3u8DL-RE are routed automatically, with M3U8, regular videos and batch jobs sharing one queue. It can also accept links pushed by browser extensions to create tasks automatically.
 
+## 🖼️ Screenshots
+
+<img src="docs/screenshots/home.png" alt="Home · Download tasks" width="100%">
+
+| Batch Download | Video Clipping |
+| :---: | :---: |
+| ![Batch Download](docs/screenshots/batch-download.png) | ![Video Clipping](docs/screenshots/clip.png) |
+
+| Batch Rename · Head/Tail Replace | Settings |
+| :---: | :---: |
+| ![Batch Rename](docs/screenshots/rename.png) | ![Settings](docs/screenshots/settings.png) |
+
+> Screenshots show the web UI (shared by Docker and local deployment); the desktop app provides the same features.
+
 ## ✨ Features
 
 ### Downloading
